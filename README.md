@@ -168,8 +168,8 @@ Config precedence (lowest → highest):
 }
 ```
 
-**Option B — Persistent Streamable HTTP Daemon + Stdio Bridge (Recommended for Multi-Session & Background Agents):**
-1. Start the daemon once (`http://localhost:3847/mcp`, optional `GEMINI_USE_AUTH_TOKEN`):
+**Option B — Persistent Streamable HTTP Daemon + Stdio Bridge (Recommended for macOS Sandbox Escape & Multi-Session):**
+1. Start the daemon once in your own terminal (`http://localhost:3847/mcp`, optional `GEMINI_USE_AUTH_TOKEN`):
    ```bash
    npm run daemon
    ```
@@ -187,6 +187,8 @@ Config precedence (lowest → highest):
      }
    }
    ```
+
+> **macOS Sandbox Note**: When Gemini App spawns a standalone `stdio` MCP server directly, macOS Seatbelt restricts child processes from accessing Login Keychain and system TLS trust verification (even with "Full File Access" checked), which can cause tools like `gh`, SSH, or Docker to fail with `x509: OSStatus -26276` or `HTTP 401: Bad credentials`. Running `npm run daemon` in your own terminal and connecting Gemini App with `--bridge` moves execution outside Gemini App's sandbox so Keychain, system TLS, and long-running background agents all work seamlessly.
 
 ### Step 4: Verify
 

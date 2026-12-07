@@ -168,8 +168,8 @@ Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml"
 }
 ```
 
-**常驻 Streamable HTTP Daemon + Stdio Bridge（推荐多会话共享与长任务保活）：**
-1. 先在终端启动常驻 Daemon（默认 `http://localhost:3847/mcp`，可选设 `GEMINI_USE_AUTH_TOKEN`）：
+**常驻 Streamable HTTP Daemon + Stdio Bridge（强烈推荐：脱离 macOS 沙箱限制 + 多会话保活）：**
+1. 先在你自己的终端启动常驻 Daemon（默认 `http://localhost:3847/mcp`，可选设 `GEMINI_USE_AUTH_TOKEN`）：
    ```bash
    npm run daemon
    ```
@@ -187,6 +187,8 @@ Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml"
      }
    }
    ```
+
+> **macOS 沙箱注意事项**：使用单进程 `stdio` 模式时，由 Gemini App 直接拉起的子进程会继承 App 的 macOS Seatbelt 沙箱（即便已勾选「授予完整文件访问权限」），系统仍会拦截子进程访问登录钥匙串（Keychain）与系统 TLS 证书信任库，导致 `gh`、SSH 等工具报 `x509: OSStatus -26276` 或 `HTTP 401: Bad credentials`。切换到 **Daemon + `--bridge` 模式**（在你自己的终端跑 `npm run daemon`）即可完全脱离 Gemini App 沙箱，无缝使用 Keychain、系统证书与长耗时后台 Agent。
 
 ### 第四步：验证生效
 

@@ -1,0 +1,101 @@
+# Copy to ~/.config/gemini-use/config.yaml (macOS/Linux)
+# or %USERPROFILE%\.config\gemini-use\config.yaml (Windows)
+
+runtime:
+  maxOutputChars: 30000
+  headRatio: 0.2
+  maxConcurrentTasks: 4
+  taskTtlHours: 72
+  stateDir: "~/.gemini-use/state"
+
+security:
+  allowedRoots:
+    - "~/workspace"
+  allowAllPaths: false
+
+providers:
+  agy:
+    displayName: "Antigravity CLI"
+    transport: cli
+    command: "agy"
+    args: ["--", "{{prompt}}"]
+    promptVia: arg
+    parser: plain-text
+    capabilities:
+      streaming: true
+      sessionResume: false
+      cancel: true
+      structuredEvents: false
+
+  claude:
+    displayName: "Claude Code CLI"
+    transport: cli
+    command: "claude"
+    args: ["-p", "{{prompt}}", "--output-format", "stream-json", "--verbose"]
+    resumeArgs: ["--resume", "{{sessionId}}", "-p", "{{prompt}}", "--output-format", "stream-json", "--verbose"]
+    promptVia: arg
+    parser: ndjson-claude
+    capabilities:
+      streaming: true
+      sessionResume: true
+      cancel: true
+      structuredEvents: true
+
+  codex:
+    displayName: "Codex CLI"
+    transport: cli
+    command: "codex"
+    args: ["exec", "--json", "{{prompt}}"]
+    promptVia: arg
+    parser: ndjson-codex
+    capabilities:
+      streaming: true
+      sessionResume: false
+      cancel: true
+      structuredEvents: true
+
+  kimi:
+    displayName: "Kimi Code CLI"
+    transport: cli
+    command: "kimi"
+    args: ["-p", "{{prompt}}"]
+    resumeArgs: ["-S", "{{sessionId}}", "-p", "{{prompt}}"]
+    promptVia: arg
+    parser: plain-text
+    capabilities:
+      streaming: true
+      sessionResume: true
+      cancel: true
+      structuredEvents: false
+
+  opencode:
+    displayName: "OpenCode (ACP)"
+    transport: acp
+    command: "opencode"
+    args: ["acp"]
+    acpPermissionPolicy: allow_once
+    capabilities:
+      streaming: true
+      sessionResume: true
+      cancel: true
+      structuredEvents: true
+
+  t3code:
+    displayName: "T3 Code Local Daemon"
+    transport: http
+    baseUrl: "${GEMINI_USE_T3CODE_URL}"
+    dispatchPath: "/api/tasks"
+    timeoutMs: 30000
+    capabilities:
+      streaming: false
+      sessionResume: false
+      cancel: false
+      structuredEvents: false
+
+# Optional downstream MCP servers aggregated under <serverId>__<toolName>
+# mcpServers:
+#   github:
+#     transport: stdio
+#     command: npx
+#     args: ["-y", "@modelcontextprotocol/server-github"]
+#     denyTools: ["*_delete*"]

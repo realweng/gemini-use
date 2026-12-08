@@ -143,61 +143,161 @@ Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml"
 
 > 安全说明：仓库级 `.gemini-use.yaml` 仅允许覆盖 `defaultProvider`、`defaultIsolation` 和 `maxOutputChars`，严格拒绝 `allowedRoots`、`providers`、`mcpServers` 等字段，杜绝打开第三方仓库引发的 RCE 风险。
 
-### 第三步：在 Gemini App 中配置 MCP
+### 第三步：接入 Gemini App（macOS / Linux 与 Windows）
 
-#### 方式 1：通过 Gemini App 图形界面（连接到 MCP 服务器 → 本地 MCP）
+#### A. macOS / Linux（原生本地 MCP，无需 Tailscale）
 
-| 表单项 | macOS / Linux 填写值 | Windows 填写值 |
-| :--- | :--- | :--- |
-| **名称** | `gemini-use` | `gemini-use` |
-| **说明** | 统一本地开发运行时：文件、终端、Git、多 Agent 编排与 MCP 聚合 | 统一本地开发运行时：文件、终端、Git、多 Agent 编排与 MCP 聚合 |
-| **命令** | `/usr/local/bin/node /你的路径/gemini-use/dist/index.js` | `node C:\你的路径\gemini-use\dist\index.js` |
-| **授予完整文件访问权限** | **勾选**（由 `gemini-use` 内部 `PathGuard` 限制白名单目录） | **勾选**（由 `gemini-use` 内部 `PathGuard` 限制白名单目录） |
+macOS 版 Gemini App 原生支持本地 MCP，推荐直接使用 **`--bridge` 模式**（`v0.4.2+` 默认自动探测 `/health` 并后台拉起本地 Daemon，多会话自动复用，无需手动启服务）：
 
-#### 方式 2：通过 JSON 配置（单进程 Stdio vs 常驻 Daemon + Bridge）
-
-**单进程 Stdio（最简单）：**
 ```json
 {
   "mcpServers": {
     "gemini-use": {
       "command": "/usr/local/bin/node",
-      "args": ["/你的路径/gemini-use/dist/index.js"]
+      "args": ["/你的路径/gemini-use/dist/index.js", "--bridge"],
+      "env": {
+        "GEMINI_USE_DAEMON_URL": "http://localhost:3847/mcp"
+      }
     }
   }
 }
 ```
 
-**常驻 Streamable HTTP Daemon + Stdio Bridge（强烈推荐：脱离 macOS 沙箱限制 + 多会话保活）：**
-1. 先在你自己的终端启动常驻 Daemon（默认 `http://localhost:3847/mcp`，可选设 `GEMINI_USE_AUTH_TOKEN`）：
-   ```bash
-   npm run daemon
+> **macOS 沙箱注意事项**：由 Gemini App 沙箱直接拉起的子进程会继承 macOS Seatbelt 沙箱，无法访问登录钥匙串（Keychain）与系统 TLS 证书信任库（可能导致 `gh`、SSH 等报 `x509: OSStatus -26276` 或 `HTTP 401`）。如需脱离沙箱执行命令，在本机终端运行 `npm run daemon`，Gemini App 的 `--bridge` 会自动探测并复用该终端实例。
+
+#### B. Windows 完整配置与接入指南（Agent 可直接按步骤执行）
+
+> **给其他 AI Agent 的执行手册**：如果你是在用户 Windows 电脑上运行的 AI Agent（如 Antigravity、Gemini CLI、Claude Code、Codex），请按以下 **Step 1 → Step 5** 顺序自动完成环境检测、构建、配置与验证；需要用户在浏览器或 Gemini 桌面端手动点击的环节均已标注 `[需用户操作]`。
+
+**客户端路径选择**：
+- **Antigravity / Gemini CLI**：原生支持本地 stdio MCP，直接执行 **Step 4A**。
+- **Windows 版 Gemini 桌面端（如 `1.24.1`）**：目前「自定义 → 关联应用 → + 自定义」**仅支持远程 HTTPS MCP + OAuth 2.0**，暂未开放本地 stdio 入口。请执行 **Step 4B（Tailscale Funnel + 内置 OAuth 2.0）**——零域名费用、永久固定域名、Windows 任务计划程序无黑框登录自启、配对窗口默认关闭且重启免重连。
+
+##### Step 1：检测 Node.js `>= 22.13.0`（兼容 `nvm-windows` 多版本共存）
+
+```powershell
+$NODE22 = (Get-Command node -ErrorAction SilentlyContinue).Source
+$ver = if ($NODE22) { & $NODE22 -p "process.versions.node" } else { "0.0.0" }
+if ([version]$ver -lt [version]"22.13.0") {
+  $nvmDir = if ($env:NVM_HOME) { $env:NVM_HOME } else { "$env:APPDATA\nvm" }
+  $found = Get-ChildItem -Path $nvmDir -Directory -Filter "v22*" -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending | Select-Object -First 1
+  if ($found) { $NODE22 = Join-Path $found.FullName "node.exe" }
+}
+& $NODE22 -v  # 必须输出 >= v22.13.0
+```
+
+##### Step 2：安装 `ripgrep` 并编译 `gemini-use`
+
+```powershell
+if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+  winget install --id BurntSushi.ripgrep.MSVC -e --accept-source-agreements --accept-package-agreements
+}
+
+Set-Location "<你的 gemini-use 仓库路径>"
+$env:PATH = "$(Split-Path $NODE22);$env:PATH"
+npm install
+npm run build
+npm test
+```
+
+##### Step 3：生成全局配置与配套路由 Skill
+
+```powershell
+# 创建全局配置（按需修改 security.allowedRoots 为用户的真实代码目录）
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\gemini-use" | Out-Null
+Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml" -Force
+
+# 安装配套 gemini-use-routing Skill
+foreach ($dir in @("$env:USERPROFILE\.agents\skills\gemini-use-routing", "$env:USERPROFILE\.gemini\skills\gemini-use-routing")) {
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  Copy-Item "skills\gemini-use-routing\SKILL.md" "$dir\SKILL.md" -Force
+}
+```
+
+##### Step 4A：接入 Antigravity / Gemini CLI（本地 Stdio）
+
+将以下 JSON 写入 `%USERPROFILE%\.gemini\config\mcp_config.json`（Antigravity）或 `%USERPROFILE%\.gemini\settings.json`（Gemini CLI），替换为实际的 `$NODE22` 与仓库绝对路径：
+
+```json
+{
+  "mcpServers": {
+    "gemini-use": {
+      "command": "D:\\path\\to\\nvm\\v22.22.2\\node.exe",
+      "args": ["C:\\path\\to\\gemini-use\\dist\\index.js"]
+    }
+  }
+}
+```
+
+##### Step 4B：接入 Windows 版 Gemini 桌面端（Tailscale Funnel + 内置 OAuth 2.0）
+
+1. **安装并启用 Tailscale Funnel**：
+   - 若未安装 Tailscale，执行：`winget install --id Tailscale.Tailscale -e`
+   - `[需用户操作]` 登录 Tailscale，在 Tailscale Admin Console → **DNS** 中开启 **MagicDNS** 与 **Enable HTTPS**，并确保 Tailnet ACL 的 `nodeAttrs` 包含 `"attr": ["funnel"]`。
+2. **一键初始化远程通道、OAuth 存储与 Windows 无弹窗自启服务**：
+   ```powershell
+   & $NODE22 .\dist\index.js remote init
    ```
-2. Gemini App 以 `--bridge` 模式接入（客户端断连或重启 stdio 进程时，后台任务与 `shell_exec` 的 `cwd` 均不丢失）：
-   ```json
-   {
-     "mcpServers": {
-       "gemini-use": {
-         "command": "/usr/local/bin/node",
-         "args": ["/你的路径/gemini-use/dist/index.js", "--bridge"],
-         "env": {
-           "GEMINI_USE_DAEMON_URL": "http://localhost:3847/mcp"
-         }
-       }
-     }
-   }
+   - 该命令会自动执行 `tailscale funnel --bg 3847`（获取永久固定域名 `https://<设备名>.<tailnet>.ts.net`）、初始化 Hash-Only `oauth.db` 并通过 `icacls` 收紧 NTFS 权限，同时注册登录时静默启动的 Windows 任务计划 `GeminiUseDaemon`。
+   - 若首次启用 Funnel 时终端输出 Tailscale 网页确认链接，`[需用户操作]` 浏览器打开确认后重新运行一次 `remote init`。
+   - 若 443 端口已被占用，可加 `--funnel-port 8443`；若改用 Cloudflare Named Tunnel / ngrok 等自定义固定域名，可加 `--public-url https://mcp.yourdomain.com`。
+3. **开启 5 分钟配对窗口（平时默认关闭，防止公网暴露审批页）**：
+   ```powershell
+   & $NODE22 .\dist\index.js oauth pair
    ```
+   记下终端输出的 `MCP Server URL`（`https://<设备名>.<tailnet>.ts.net/mcp`）与一次性 8 位 `Passcode`（`XXXX-XXXX`）。
+4. **`[需用户操作]` 在 Windows Gemini 桌面端完成关联**：
+   - 打开左侧栏 **「自定义」→ 顶部「关联应用」→「+ 自定义」**
+   - 在「MCP 服务器网址」填入终端输出的 `MCP Server URL`，点击「下一步」
+   - 在弹出的浏览器审批页中核对 `Redirect URI`，输入终端打印的 8 位 `Passcode` 并点击 **Approve**
+   - 审批完成后配对窗口**自动关闭**；后续重启 Windows 后 Tailscale 与 `GeminiUseDaemon` 会自动恢复，Gemini 桌面端通过 Refresh Token 无感续连，无需再次配对。
+   - （可选）在 **「自定义」→ 顶部「技能」** 导入 `skills/gemini-use-routing/SKILL.md`。
 
-> **macOS 沙箱注意事项**：使用单进程 `stdio` 模式时，由 Gemini App 直接拉起的子进程会继承 App 的 macOS Seatbelt 沙箱（即便已勾选「授予完整文件访问权限」），系统仍会拦截子进程访问登录钥匙串（Keychain）与系统 TLS 证书信任库，导致 `gh`、SSH 等工具报 `x509: OSStatus -26276` 或 `HTTP 401: Bad credentials`。切换到 **Daemon + `--bridge` 模式**（在你自己的终端跑 `npm run daemon`）即可完全脱离 Gemini App 沙箱，无缝使用 Keychain、系统证书与长耗时后台 Agent。
+##### Step 5：验证生效与日常运维命令
 
-### 第四步：验证生效
-
-在 Gemini App 新开一个对话，直接发送：
+在 Gemini 桌面端新开对话，发送：
 > 调用 `agent_list_providers(check_health: true)`，看看当前本机有哪些编程 Agent 已经就绪。
+
+常用远程运维命令：
+```powershell
+& $NODE22 .\dist\index.js oauth status       # 查看 Daemon 状态、公网 URL、配对窗口与已配对客户端
+& $NODE22 .\dist\index.js oauth pair         # 重新开启 5 分钟配对窗口（新增设备或重新配对）
+& $NODE22 .\dist\index.js oauth close        # 提前关闭当前配对窗口
+& $NODE22 .\dist\index.js oauth revoke <id>  # 吊销指定 OAuth 客户端及其全部会话
+& $NODE22 .\dist\index.js oauth revoke-all   # 紧急一键吊销全部远端 Token 并踢掉活跃会话（支持离线执行）
+& $NODE22 .\dist\index.js service status     # 查看 Windows 任务计划 / macOS LaunchAgent / Linux systemd --user 状态
+& $NODE22 .\dist\index.js service restart    # 重启后台自启 Daemon
+& $NODE22 .\dist\index.js service uninstall  # 卸载后台自启服务
+```
+
+#### C. Linux 与 WSL2（Windows Gemini 桌面端直连 WSL2 开发环境）
+
+如果你在 **Windows 上运行 Gemini 桌面端**、但代码与开发工具链全部在 **WSL2（Ubuntu / Debian 等）** 或独立 **Linux 服务器**中，可以直接把 `gemini-use` 安装在 WSL2 / Linux 内部，通过 **Tailscale Funnel + 内置 OAuth 2.0 + `systemd --user`** 让 Windows Gemini 桌面端安全直连 WSL2 内的文件、Git、Shell 和本地 Agent：
+
+1. **前置检查（WSL2 推荐）**：
+   - 确认 WSL2 已开启 `systemd`（检查 `systemctl --user status`；若未开启，在 WSL2 内将 `[boot]` 与 `systemd=true` 写入 `/etc/wsl.conf`，然后在 Windows PowerShell 执行 `wsl --shutdown` 重启 WSL2）。
+   - **Tailscale 复用技巧（WSL2 极简方案）**：只需在 **Windows 宿主机**安装并登录 Tailscale（开启 MagicDNS + Enable HTTPS + ACL `funnel`）即可，无需在 WSL2 里重复安装！因为 WSL2 默认开启 `localhostForwarding=true`，`gemini-use remote init` 在 WSL2 内会自动探测并调用 `/mnt/c/Program Files/Tailscale/tailscale.exe`，将 Windows 宿主机的固定域名 `https://<设备名>.<tailnet>.ts.net` 自动转发到 WSL2 的 `127.0.0.1:3847`。纯 Linux 服务器则直接安装 Linux 版 `tailscale`。
+2. **在 WSL2 / Linux 内构建并一键初始化**：
+   ```bash
+   # 确保 Node.js >= 22.13.0、git、rg 已就绪
+   npm install && npm run build && npm test
+   mkdir -p ~/.config/gemini-use && cp config.example.yaml ~/.config/gemini-use/config.yaml
+
+   # 一键配置 Tailscale Funnel + Hash-Only oauth.db + systemd --user 自启服务
+   node ./dist/index.js remote init
+   ```
+   - `remote init` 会自动生成并启用 `~/.config/systemd/user/gemini-use-daemon.service`（保留当前 `PATH`，确保能找到 `rg` / `nvm` / Agent CLI）。
+   - 纯 Linux 无桌面会话建议额外执行 `sudo loginctl enable-linger $USER` 以实现开机自启保活。
+3. **开启 5 分钟配对窗口并在 Windows Gemini 桌面端关联**：
+   ```bash
+   node ./dist/index.js oauth pair
+   ```
+   将终端打印的 `MCP Server URL` 填入 Windows Gemini 桌面端（**自定义 → 关联应用 → + 自定义**），在浏览器审批页输入 8 位 `Passcode` 即可完成绑定。日常运维同样使用 `oauth status` / `oauth revoke-all` / `service status|restart|uninstall`。
 
 ## 配套路由技能（`gemini-use-routing`）
 
-仓库已内置配套的 Agent Skill：[`skills/gemini-use-routing/SKILL.md`](./skills/gemini-use-routing/SKILL.md)，用于指导 Gemini App 根据任务粒度自动决策——小范围查改走 `fs_read` / `fs_edit` / `shell_exec` 原子闭环，跨文件重构走 `checkpoint` 委派，同仓并发任务走 `worktree` 隔离，外部服务走 `mcp_proxy_*`。
+仓库已内置配套的 Agent Skill：[`skills/gemini-use-routing/SKILL.md`](./skills/gemini-use-routing/SKILL.md)，用于指导 Gemini App 根据任务粒度自动决策——单仓直接读写优先原生能力，跨仓、脱离沙箱 Shell、Git 快照/Worktree 与多 Agent 编排走 `gemini-use`。
 
 - **在 Gemini App 中导入**：在 Skills Manager 中导入 `skills/gemini-use-routing/SKILL.md`，或直接让 Gemini 从本仓库导入。
 - **跨机或其他 Agent CLI 复用**：将 `skills/gemini-use-routing` 目录复制到 `~/.agents/skills/` 或项目 `.agents/skills/` 下即可。
@@ -207,10 +307,11 @@ Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml"
 - `GEMINI_USE_CONFIG`：指定全局 `config.yaml` 路径
 - `GEMINI_USE_ROOTS`：工作区根目录白名单（macOS/Linux 用 `:` 分隔，Windows 用 `;` 分隔）
 - `GEMINI_USE_ALLOW_ALL`：设为 `true` 或 `1` 放开目录白名单限制
-- `GEMINI_USE_STATE_DIR`：SQLite 数据库、JSONL 日志与 Worktree 存储目录（默认 `~/.gemini-use/state`）
+- `GEMINI_USE_STATE_DIR`：SQLite 数据库（`tasks.db` / `oauth.db`）、JSONL 日志与 Worktree 存储目录（默认 `~/.gemini-use/state`）
 - `GEMINI_USE_MAX_OUTPUT_CHARS`：单次工具返回最大字符数（默认 `30000`）
 - `GEMINI_USE_MODE`：运行模式，`stdio`（默认）、`daemon` 或 `bridge`
-- `GEMINI_USE_HOST` / `GEMINI_USE_PORT` / `GEMINI_USE_AUTH_TOKEN`：HTTP Daemon 监听地址与可选 Bearer 鉴权
-- `GEMINI_USE_DAEMON_URL`：`--bridge` 模式连接的 Daemon 地址
+- `GEMINI_USE_HOST` / `GEMINI_USE_PORT` / `GEMINI_USE_AUTH_TOKEN`：HTTP Daemon 监听地址与可选静态 Bearer 鉴权
+- `GEMINI_USE_DAEMON_URL` / `GEMINI_USE_AUTO_START_DAEMON`：`--bridge` 模式连接的 Daemon 地址及自动拉起开关（默认开启，设为 `false` 关闭）
+- `GEMINI_USE_OAUTH` / `GEMINI_USE_PUBLIC_URL` / `GEMINI_USE_OAUTH_REDIRECT_URIS` / `GEMINI_USE_OAUTH_CLIENT_ID` / `GEMINI_USE_OAUTH_CLIENT_SECRET` / `GEMINI_USE_TAILSCALE_BIN`：远程 OAuth 2.0 模式与 Tailscale Funnel 配置项
 
 更完整的架构设计与接口规格请参阅 [`docs/DESIGN.md`](./docs/DESIGN.md)。

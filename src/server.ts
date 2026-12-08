@@ -5,9 +5,11 @@ import type { GlobalConfig } from "./config/schema.js";
 import { toMcpError, toMcpOk } from "./errors.js";
 import { McpProxyHub } from "./mcp-proxy/hub.js";
 import { ProviderRegistry } from "./providers/registry.js";
+import { ProcessRegistry } from "./runtime/process-registry.js";
 import { ProgressBridge, type SendProgressFn } from "./runtime/progress-bridge.js";
 import { TaskManager } from "./runtime/task-manager.js";
 import { PathGuard } from "./security/path-guard.js";
+import { SkillRegistry } from "./skills/registry.js";
 import {
   handleAgentListProvidersTool,
   handleAgentRunTool,
@@ -26,14 +28,18 @@ import {
   handleGitWorktreeCleanup,
   handleGitWorktreeList,
 } from "./tools/git.js";
+import { handleProcessControl, handleProcessInspect } from "./tools/process.js";
 import { handleFsSearch } from "./tools/search.js";
 import { ShellRunner } from "./tools/shell.js";
+import { handleSkillInspect, handleSkillRun } from "./tools/skill.js";
 
 export interface RuntimeCore {
   config: GlobalConfig;
   pathGuard: PathGuard;
   registry: ProviderRegistry;
   taskManager: TaskManager;
+  processRegistry: ProcessRegistry;
+  skillRegistry: SkillRegistry;
   shellRunner: ShellRunner;
   mcpProxy: McpProxyHub;
 }
@@ -42,10 +48,27 @@ export interface RuntimeServerBundle extends RuntimeCore {
   server: McpServer;
 }
 
-export function createRuntimeCore(config = loadGlobalConfig()): RuntimeCore {
+export function createRuntimeCore(
+  config = loadGlobalConfig(),
+  options: { isDaemonMode?: boolean } = {}
+): RuntimeCore {
   const pathGuard = new PathGuard(config.security.allowedRoots, config.security.allowAllPaths);
   const registry = new ProviderRegistry(config.providers, pathGuard);
   const taskManager = new TaskManager(config, registry);
+  const processRegistry = new ProcessRegistry({
+    store: taskManager.getStore(),
+    pathGuard,
+    stateDir: config.runtime.stateDir,
+    isDaemonMode: options.isDaemonMode ?? false,
+    defaultIdleTtlMinutes: config.processes.defaultIdleTtlMinutes,
+    maxConcurrent: config.processes.maxConcurrent,
+    logMaxBytes: config.processes.logMaxBytes,
+  });
+  const skillRegistry = new SkillRegistry({
+    roots: config.skills.roots,
+    maxListEntries: config.skills.maxListEntries,
+    readMaxChars: config.skills.readMaxChars,
+  });
   const shellRunner = new ShellRunner({
     pathGuard,
     maxOutputChars: config.runtime.maxOutputChars,
@@ -53,11 +76,29 @@ export function createRuntimeCore(config = loadGlobalConfig()): RuntimeCore {
     sessionStore: taskManager.getStore(),
   });
   const mcpProxy = new McpProxyHub(config.mcpServers);
-  return { config, pathGuard, registry, taskManager, shellRunner, mcpProxy };
+  return {
+    config,
+    pathGuard,
+    registry,
+    taskManager,
+    processRegistry,
+    skillRegistry,
+    shellRunner,
+    mcpProxy,
+  };
 }
 
 export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
-  const { config, pathGuard, registry, taskManager, shellRunner, mcpProxy } = core;
+  const {
+    config,
+    pathGuard,
+    registry,
+    taskManager,
+    processRegistry,
+    skillRegistry,
+    shellRunner,
+    mcpProxy,
+  } = core;
   const sharedCtx = {
     pathGuard,
     maxOutputChars: config.runtime.maxOutputChars,
@@ -77,12 +118,14 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
 
   server.tool(
     "fs_read",
-    "Read a file with line numbers and sha256 (streams >2MB files, rejects binary), or list a directory.",
+    "Read a file with line numbers and sha256 (streams >2MB, rejects binary), or list a directory / bounded BFS tree (depth 1-4).",
     {
       path: z.string().describe("Absolute path or path relative to primary workspace root."),
       start_line: z.number().int().positive().optional().describe("1-based starting line number."),
       end_line: z.number().int().positive().optional().describe("1-based ending line number (inclusive)."),
       max_lines: z.number().int().positive().optional().describe("Max lines to return (default 250, max 2000)."),
+      depth: z.number().int().min(1).max(4).optional().describe("Directory BFS tree depth (default 1, max 4)."),
+      max_entries: z.number().int().min(1).max(500).optional().describe("Max tree entries (default 200, max 500)."),
     },
     { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async (args) => {
@@ -151,18 +194,23 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
 
   server.tool(
     "fs_batch_edit",
-    "Two-phase atomic multi-file edit (up to 30 edits, supporting exact replace, unified-diff patch, create, overwrite) with out-of-band Git checkpointing, CRLF preservation, optional inline verify_cmds, and rollback.",
+    "Two-phase atomic multi-file edit (up to 30 edits: replace/patch/create/overwrite/delete/rename) with out-of-band Git checkpointing, same-volume LIFO rollback, and optional verify_cmds.",
     {
       edits: z
         .array(
           z.object({
             path: z.string().describe("Target file path."),
-            mode: z.enum(["replace", "create", "overwrite", "patch"]).optional().describe("Edit mode (default: replace)."),
+            mode: z
+              .enum(["replace", "create", "overwrite", "patch", "delete", "rename"])
+              .optional()
+              .describe("Edit mode (default: replace)."),
             old_text: z.string().optional().describe("Exact non-empty text to replace when mode='replace'."),
             new_text: z.string().optional().describe("Replacement text, full file content, or unified diff when mode='patch'."),
             patch: z.string().optional().describe("Unified diff hunks (@@ -line +line @@) when mode='patch'."),
             replace_all: z.boolean().optional().describe("Replace all occurrences when mode='replace'."),
             expected_hash: z.string().optional().describe("Optional sha256 from fs_read/fs_read_many for optimistic locking."),
+            new_path: z.string().optional().describe("Destination file path when mode='rename'."),
+            overwrite: z.boolean().optional().describe("Allow overwriting destination on mode='rename' (default: false)."),
           })
         )
         .min(1)
@@ -208,6 +256,10 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
       paths: z.array(z.string().min(1)).optional().describe("Optional explicit file paths to include."),
       glob: z.string().optional().describe("Optional ripgrep glob filter, e.g. '*.ts'."),
       include_git_status: z.boolean().optional().describe("Include Git branch/status/recent log (default: true)."),
+      include_instructions: z
+        .enum(["inline", "none"])
+        .optional()
+        .describe("Auto-read primary repo instruction file wrapped as untrusted (default: 'inline')."),
       outline_only: z.boolean().optional().describe("Read structural outlines instead of full files (default: true)."),
       max_files: z.number().int().min(1).max(20).optional().describe("Max files to read (default: 8, max: 20)."),
     },
@@ -313,8 +365,9 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
     {
       workdir: z.string().describe("Repository path."),
       include_diff: z.boolean().optional().describe("Include unified diff output (default: true)."),
-      staged: z.boolean().optional().describe("Show staged diff only (--staged). Mutually exclusive with base."),
+      staged: z.boolean().optional().describe("Show staged diff only (--staged). Mutually exclusive with base/commit."),
       base: z.string().optional().describe("Optional base revision to diff against (e.g. HEAD~1, main)."),
+      commit: z.string().optional().describe("Inspect a single commit via git show (mutually exclusive with staged/base)."),
       log_count: z.number().int().min(0).max(30).optional().describe("Number of recent commits to show (default: 5, max: 30)."),
       paths: z.array(z.string().min(1)).optional().describe("Optional pathspec filters for diff."),
       exclude_lockfiles: z
@@ -543,6 +596,104 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
     async (args) => {
       try {
         return toMcpOk(await mcpProxy.callTool(args.tool, args.arguments ?? {}));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "process_inspect",
+    "Read-only inspection of managed background processes: list, loopback health status, or incremental disk logs.",
+    {
+      action: z.enum(["list", "status", "logs"]).describe("Action: list, status, or logs."),
+      id: z.string().optional().describe("Process ID (required for status/logs)."),
+      health_check: z.string().optional().describe("Optional loopback probe override (tcp:<port> or http://localhost:<port>/path)."),
+      cursor: z.string().optional().describe("Log cursor '<generation>:<offset>' from prior logs call."),
+      tail_lines: z.number().int().min(1).max(300).optional().describe("Max trailing lines (default 80, max 300)."),
+      max_chars: z.number().int().min(500).max(8000).optional().describe("Max log chars (default 8000)."),
+      raw: z.boolean().optional().describe("Keep raw ANSI codes (default: false)."),
+    },
+    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async (args) => {
+      try {
+        return toMcpOk(await handleProcessInspect({ processRegistry }, args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "process_control",
+    "Start, stop, or restart a long-running background process (e.g. dev server) with 1h idle TTL and loopback readiness probe.",
+    {
+      action: z.enum(["start", "stop", "restart"]).describe("Action: start, stop, or restart."),
+      id: z.string().describe("Process ID (alphanumeric, . _ -; max 64 chars)."),
+      command: z.string().optional().describe("Command or executable to run (required for start)."),
+      args: z.array(z.string()).optional().describe("Optional argv array (runs shell-free when set)."),
+      cwd: z.string().optional().describe("Working directory inside allowedRoots."),
+      health_check: z.string().optional().describe("Loopback readiness probe (tcp:<port> or http://localhost:<port>/path)."),
+      ready_timeout_ms: z.number().int().min(1000).max(60000).optional().describe("Readiness timeout ms (default 15000, max 60000)."),
+    },
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    async (args) => {
+      try {
+        return toMcpOk(await handleProcessControl({ processRegistry }, args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "skill_inspect",
+    "Read-only discovery and paginated reading of local ~/.agents skills (skips .disabled-*, supports @scope and TOC).",
+    {
+      action: z.enum(["list", "read"]).describe("Action: list or read."),
+      query: z.string().optional().describe("Keyword filter for list."),
+      scope: z.string().optional().describe("Optional @scope filter (e.g. '@agents')."),
+      limit: z.number().int().min(1).max(50).optional().describe("Max list items (default 25, max 50)."),
+      skill: z.string().optional().describe("Skill ID to read (required for read)."),
+      file: z.string().optional().describe("Relative file inside skill dir (default: SKILL.md)."),
+      section: z.string().optional().describe("Markdown heading title to extract."),
+      offset: z.number().int().min(0).optional().describe("Char offset for paginated read."),
+      read_limit: z.number().int().min(500).max(12000).optional().describe("Max chars to read (default 12000)."),
+    },
+    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async (args) => {
+      try {
+        return toMcpOk(
+          await handleSkillInspect(
+            { skillRegistry, pathGuard, headRatio: config.runtime.headRatio },
+            args
+          )
+        );
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "skill_run",
+    "Execute a script inside a local ~/.agents skill's scripts/ directory via shell-free execFile with env sanitization.",
+    {
+      skill: z.string().describe("Skill ID (from skill_inspect list)."),
+      script: z.string().describe("Script path relative to <skillDir>/scripts/."),
+      args: z.array(z.string()).optional().describe("Command-line arguments passed to the script."),
+      cwd: z.string().optional().describe("Working directory inside allowedRoots."),
+      timeout_ms: z.number().int().min(1000).max(300000).optional().describe("Timeout ms (default 30000, max 300000)."),
+    },
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    async (args) => {
+      try {
+        return toMcpOk(
+          await handleSkillRun(
+            { skillRegistry, pathGuard, headRatio: config.runtime.headRatio },
+            args
+          )
+        );
       } catch (err) {
         return toMcpError(err);
       }

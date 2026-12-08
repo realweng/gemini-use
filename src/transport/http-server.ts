@@ -163,6 +163,8 @@ export async function startHttpDaemon(
           version: core.config.serverVersion,
           activeSessions: sessions.size,
           activeTasks: core.taskManager.getActiveCount(),
+          activeProcesses: core.processRegistry.getActiveCount(),
+          ...core.processRegistry.getProvenance(),
         });
         return;
       }

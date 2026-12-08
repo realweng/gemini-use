@@ -2,9 +2,9 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**`gemini-use` is a cross-platform (macOS, Linux, Windows) unified local development MCP runtime gateway built for Gemini App** (and any MCP-compatible client).
+**`gemini-use` is the local prosthetic body for Gemini App** — a cross-platform (macOS, Linux, Windows) MCP runtime that turns Gemini App (and any MCP-compatible client) into a standalone, full-loop local coding agent.
 
-Instead of installing half a dozen fragmented MCP servers or repeatedly authorizing folders, `gemini-use` gives Gemini App one clean, native-grade interface to inspect files, edit code atomically, run stateful shell commands, snapshot/rollback Git workspaces, delegate heavy coding loops to local Agent CLIs (`agy`, Claude Code, Codex, Kimi, Aider, OpenCode, `t3code`, etc.), and aggregate downstream MCP servers.
+Instead of wiring up half a dozen fragmented MCP servers or repeatedly re-authorizing folders, `gemini-use` equips Gemini App with one unified set of local limbs: realpath-guarded file & tree inspection, two-phase atomic multi-file edits with LIFO rollback, persistent stateful shells and managed background dev servers, zero-stash Git checkpoints and parallel worktrees, executable local `~/.agents` skills, multi-agent CLI/HTTP/ACP delegation (`agy`, Claude Code, Codex, Kimi, Aider, OpenCode, `t3code`), and downstream MCP aggregation.
 
 ## Architecture & Interaction Flows
 
@@ -88,20 +88,24 @@ sequenceDiagram
 - **Persistence & Bounded Memory (`src/runtime/`)**: Uses Node's built-in `node:sqlite` (`tasks.db`) with startup zombie reconciliation (`ps` on POSIX, `tasklist` on Windows) and TTL cleanup. Live previews use a `20% Head + 80% Tail` character buffer while full structured events stream to `<stateDir>/logs/<taskId>.jsonl`.
 - **Downstream MCP Proxy (`src/mcp-proxy/`)**: Connects external stdio or Streamable HTTP MCP servers declared under `mcpServers`, exposing tools as `<serverId>__<toolName>` with wildcard `allowTools`/`denyTools` (deny wins) and audit logging.
 
-## Built-in Tools (21)
+## Built-in Tools (25)
 
 | Category | Tool | Purpose |
 | :--- | :--- | :--- |
-| **Files & Search** | `fs_read` | Read files with line numbers & `sha256`, or list directories |
+| **Files & Search** | `fs_read` | Read files with line numbers & `sha256`, or list directories / bounded BFS trees (`depth` 1–4) |
 | | `fs_read_many` | Batch read up to 20 files/dirs (`full` or `outline` symbols) with dynamic output budgeting |
-| | `repo_gather` | One-popup discovery: Git status/branch + `rg` search + outline/full reads in 1 call |
+| | `repo_gather` | One-popup discovery: Git status/branch + untrusted-framed repo instructions + `rg` search + outline/full reads |
 | | `fs_edit` | Atomic search-and-replace / create / overwrite with `expected_hash` & `dry_run` |
-| | `fs_batch_edit` | Two-phase atomic multi-file edit (`replace`/`patch`/`create`/`overwrite`) with out-of-band checkpoint, inline `verify_cmds`, and rollback |
+| | `fs_batch_edit` | Two-phase atomic multi-file edit (`replace`/`patch`/`create`/`overwrite`/single-file `delete`/`rename`) with out-of-band checkpoint, same-volume LIFO rollback & inline `verify_cmds` |
 | | `fs_search` | Streaming `ripgrep` content or filename search with global result cap |
-| **Shell** | `shell_exec` | Cross-platform stateful shell per `session_id` with process-tree cleanup |
+| **Shell & Processes** | `shell_exec` | Cross-platform stateful shell per `session_id` with process-tree cleanup |
 | | `shell_batch` | Run up to 10 ordered shell commands under 1 confirmation (`stop_on_error: true`) |
+| | `process_inspect` | Read-only inspection of managed background processes (`list`/`status`/disk-backed cursor `logs` + loopback probe) |
+| | `process_control` | Start, stop, or restart persistent background dev servers with 1h idle TTL & readiness probes |
+| **Local Skills** | `skill_inspect` | Read-only discovery & paginated reading of local `~/.agents` skills (skips `.disabled-*`, supports `@scope` & TOC) |
+| | `skill_run` | Shell-free `execFile` runner for `<skillDir>/scripts/*` with `realpath` containment & env sanitization |
 | **Git Safety** | `git_diff` | Concise `git status`, `diff --stat`, and bounded unified diff |
-| | `git_inspect` | Single read-only Git snapshot (branch, status, recent log, diff stat & filtered diff) |
+| | `git_inspect` | Single read-only Git snapshot (branch, status, recent log, diff stat, lockfile-filtered diff, or single `commit` `git show`) |
 | | `git_stage_and_commit` | Structured local branch creation, staging, and commit in 1 call (no push/reset) |
 | | `git_checkpoint` | Snapshot tracked + untracked files via temporary index (no stash pollution) |
 | | `git_rollback` | Roll back to a checkpoint while keeping ignored files like `.env` |

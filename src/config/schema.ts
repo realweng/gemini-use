@@ -85,11 +85,25 @@ export const WorkspaceConfigSchema = z.object({
   allowWrite: z.boolean().default(true),
 });
 
+export const SkillsConfigSchema = z.object({
+  roots: z.array(z.string().min(1)).default([]),
+  maxListEntries: z.number().int().min(1).max(50).default(25),
+  readMaxChars: z.number().int().min(1000).max(12_000).default(12_000),
+});
+
+export const ProcessesConfigSchema = z.object({
+  defaultIdleTtlMinutes: z.number().int().min(1).max(60).default(60),
+  maxConcurrent: z.number().int().min(1).max(8).default(4),
+  logMaxBytes: z.number().int().min(65_536).max(50 * 1024 * 1024).default(5 * 1024 * 1024),
+});
+
 export const GlobalConfigSchema = z.object({
   serverName: z.string().default("gemini-use"),
-  serverVersion: z.string().default("0.6.0"),
+  serverVersion: z.string().default("0.7.0"),
   runtime: RuntimeConfigSchema,
   security: SecurityConfigSchema,
+  skills: SkillsConfigSchema.default({}),
+  processes: ProcessesConfigSchema.default({}),
   workspaces: z.record(WorkspaceConfigSchema).default({}),
   providers: z.record(ProviderManifestSchema),
   mcpServers: z.record(DownstreamMcpServerSchema).default({}),
@@ -110,6 +124,8 @@ export const FORBIDDEN_REPO_KEYS = new Set([
   "allowedRoots",
   "allowAllPaths",
   "security",
+  "skills",
+  "processes",
   "providers",
   "mcpServers",
   "stateDir",

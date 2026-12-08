@@ -93,6 +93,7 @@ export async function handleGitInspect(
     include_diff?: boolean;
     staged?: boolean;
     base?: string;
+    commit?: string;
     log_count?: number;
     paths?: string[];
     exclude_lockfiles?: boolean;
@@ -104,6 +105,7 @@ export async function handleGitInspect(
     includeDiff: input.include_diff,
     staged: input.staged,
     base: input.base,
+    commit: input.commit,
     logCount: input.log_count,
     paths: input.paths,
     excludeLockfiles: input.exclude_lockfiles,

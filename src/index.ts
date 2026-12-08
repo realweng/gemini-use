@@ -71,13 +71,15 @@ async function main() {
   }
 
   const config = loadGlobalConfig();
-  const core = createRuntimeCore(config);
+  const core = createRuntimeCore(config, { isDaemonMode: mode === "daemon" });
   const { orphanedReconciled, expiredPurged } = await core.taskManager.init();
+  await core.processRegistry.init();
   const proxyStatuses = await core.mcpProxy.connectAll();
   const proxiedCount = core.mcpProxy.listProxiedTools().length;
 
   const shutdownAll = async () => {
     await core.mcpProxy.closeAll().catch(() => {});
+    await core.processRegistry.shutdown().catch(() => {});
     await core.taskManager.shutdown().catch(() => {});
   };
 

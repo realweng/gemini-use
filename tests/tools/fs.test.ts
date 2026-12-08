@@ -92,4 +92,27 @@ describe("fs_read & fs_edit", () => {
     // File untouched after dry_run
     expect(fs.readFileSync(target, "utf8")).toBe("hello\nworld\n");
   });
+
+  it("renders bounded BFS directory trees with depth, default ignores, and symlink cycle/escape guards", async () => {
+    const { dir, ctx } = makeCtx();
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-use-outside-"));
+    tmpDirs.push(outside);
+    fs.writeFileSync(path.join(outside, "secret.txt"), "nope", "utf8");
+
+    fs.mkdirSync(path.join(dir, "src", "nested"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "src", "index.ts"), "export {};\n", "utf8");
+    fs.writeFileSync(path.join(dir, "src", "nested", "deep.ts"), "export {};\n", "utf8");
+    fs.writeFileSync(path.join(dir, "node_modules", "pkg", "ignored.js"), "", "utf8");
+    fs.symlinkSync(dir, path.join(dir, "src", "loop"));
+    fs.symlinkSync(outside, path.join(dir, "src", "escape"));
+
+    const tree = await handleFsRead(ctx, { path: dir, depth: 3 });
+    expect(tree).toContain("Directory Tree:");
+    expect(tree).toContain("src/index.ts");
+    expect(tree).toContain("src/nested/deep.ts");
+    expect(tree).not.toContain("node_modules");
+    expect(tree).not.toContain("secret.txt");
+    expect(tree).toContain("skipped_symlinks=");
+  });
 });

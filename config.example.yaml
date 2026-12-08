@@ -13,6 +13,19 @@ security:
     - "~/workspace"
   allowAllPaths: false
 
+# Read-only local skill roots (default: ["~/.agents"]; set [] to disable)
+skills:
+  roots:
+    - "~/.agents"
+  maxListEntries: 25
+  readMaxChars: 12000
+
+# Managed background dev-server defaults
+processes:
+  defaultIdleTtlMinutes: 60
+  maxConcurrent: 4
+  logMaxBytes: 5242880
+
 providers:
   agy:
     displayName: "Antigravity CLI"

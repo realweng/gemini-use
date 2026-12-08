@@ -103,5 +103,17 @@ describe("git_inspect & git_stage_and_commit", () => {
       encoding: "utf8",
     }).trim();
     expect(activeBranch).toBe("feat/batch-test");
+
+    // git_inspect(commit) supports single commit, blocks range injection & mutual exclusivity
+    const showOut = await inspectGitRepo({ workdir: dir, commit: second.commit_sha });
+    expect(showOut).toContain("feat: bump v to 2");
+    expect(showOut).toContain("export const v = 2;");
+
+    await expect(
+      inspectGitRepo({ workdir: dir, commit: `${first.commit_sha}..${second.commit_sha}` })
+    ).rejects.toThrow(/range syntax/i);
+    await expect(
+      inspectGitRepo({ workdir: dir, commit: second.commit_sha, staged: true })
+    ).rejects.toThrow(/cannot be combined/i);
   });
 });

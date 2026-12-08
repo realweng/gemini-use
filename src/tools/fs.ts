@@ -1,14 +1,29 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import readline from "node:readline";
+import { promisify } from "node:util";
 import { AppError } from "../errors.js";
 import { BoundedOutputBuffer } from "../runtime/log-stream.js";
 import type { PathGuard } from "../security/path-guard.js";
 
+const execFileAsync = promisify(execFile);
 const TWO_MB = 2 * 1024 * 1024;
 const BINARY_SAMPLE_BYTES = 8192;
+const TREE_MAX_CHARS = 8_000;
+const TREE_PER_DIR_CAP = 50;
+const DEFAULT_TREE_IGNORES = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  "target",
+  "__pycache__",
+  ".venv",
+]);
 
 export interface FsToolsContext {
   pathGuard: PathGuard;
@@ -21,6 +36,212 @@ export interface FsReadInput {
   start_line?: number;
   end_line?: number;
   max_lines?: number;
+  depth?: number;
+  max_entries?: number;
+}
+
+async function detectGitRoot(dir: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: dir,
+      timeout: 3_000,
+    });
+    const top = stdout.trim();
+    return top ? fs.realpathSync(top) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function filterGitIgnored(gitRoot: string, relPaths: string[]): Promise<Set<string>> {
+  const ignored = new Set<string>();
+  if (relPaths.length === 0) return ignored;
+  try {
+    const { spawn } = await import("node:child_process");
+    const out = await new Promise<string>((resolve) => {
+      const child = spawn("git", ["check-ignore", "-z", "--stdin"], {
+        cwd: gitRoot,
+        stdio: ["pipe", "pipe", "ignore"],
+      });
+      const chunks: Buffer[] = [];
+      child.stdout.on("data", (c: Buffer) => chunks.push(c));
+      const timer = setTimeout(() => {
+        child.kill();
+        resolve("");
+      }, 3_000);
+      timer.unref();
+      child.once("close", () => {
+        clearTimeout(timer);
+        resolve(Buffer.concat(chunks).toString("utf8"));
+      });
+      child.once("error", () => {
+        clearTimeout(timer);
+        resolve("");
+      });
+      child.stdin.end(`${relPaths.join("\0")}\0`);
+    });
+    for (const entry of out.split("\0")) {
+      if (entry) ignored.add(entry);
+    }
+  } catch {
+    // Non-fatal fallback to default ignores
+  }
+  return ignored;
+}
+
+async function renderDirectoryTree(
+  ctx: FsToolsContext,
+  rootDir: string,
+  depth: number,
+  maxEntries: number
+): Promise<string> {
+  const clampedDepth = Math.max(1, Math.min(depth, 4));
+  const clampedMaxEntries = Math.max(1, Math.min(maxEntries, 500));
+  const gitRoot = await detectGitRoot(rootDir);
+
+  const visited = new Set<string>();
+  try {
+    const rootSt = await fsp.stat(rootDir, { bigint: true });
+    visited.add(`${rootSt.dev}:${rootSt.ino}`);
+  } catch {
+    // ignore
+  }
+
+  interface QueueNode {
+    dir: string;
+    relPrefix: string;
+    level: number;
+  }
+
+  const queue: QueueNode[] = [{ dir: rootDir, relPrefix: "", level: 1 }];
+  const treeLines: string[] = [];
+  let emittedEntries = 0;
+  let truncatedByEntries = false;
+  let truncatedByChars = false;
+  let skippedIgnored = 0;
+  let skippedSymlinks = 0;
+  let currentChars = 0;
+
+  while (queue.length > 0 && !truncatedByEntries && !truncatedByChars) {
+    const node = queue.shift()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(node.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    entries.sort(
+      (a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name)
+    );
+
+    const candidateNames: Array<{ ent: fs.Dirent; fullPath: string; relFromGit?: string }> = [];
+    const gitCheckBatch: string[] = [];
+
+    for (const ent of entries) {
+      if (DEFAULT_TREE_IGNORES.has(ent.name)) {
+        skippedIgnored++;
+        continue;
+      }
+      const fullPath = path.join(node.dir, ent.name);
+      let relFromGit: string | undefined;
+      if (gitRoot) {
+        const rel = path.relative(gitRoot, fullPath).split(path.sep).join("/");
+        if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+          relFromGit = rel;
+          gitCheckBatch.push(rel);
+        }
+      }
+      candidateNames.push({ ent, fullPath, relFromGit });
+    }
+
+    const gitIgnored = gitRoot ? await filterGitIgnored(gitRoot, gitCheckBatch) : new Set<string>();
+
+    let dirShown = 0;
+    let dirHidden = 0;
+    const indent = "  ".repeat(node.level - 1);
+
+    for (const item of candidateNames) {
+      if (item.relFromGit && gitIgnored.has(item.relFromGit)) {
+        skippedIgnored++;
+        continue;
+      }
+
+      if (dirShown >= TREE_PER_DIR_CAP) {
+        dirHidden++;
+        continue;
+      }
+
+      if (emittedEntries >= clampedMaxEntries) {
+        truncatedByEntries = true;
+        break;
+      }
+
+      let isDir = item.ent.isDirectory();
+      let realTarget = item.fullPath;
+
+      if (item.ent.isSymbolicLink()) {
+        try {
+          realTarget = await ctx.pathGuard.resolve(item.fullPath);
+          const st = await fsp.stat(realTarget, { bigint: true });
+          isDir = st.isDirectory();
+          if (isDir) {
+            const key = `${st.dev}:${st.ino}`;
+            if (visited.has(key)) {
+              skippedSymlinks++;
+              continue;
+            }
+            visited.add(key);
+          }
+        } catch {
+          skippedSymlinks++;
+          continue;
+        }
+      } else if (isDir) {
+        try {
+          const st = await fsp.stat(item.fullPath, { bigint: true });
+          const key = `${st.dev}:${st.ino}`;
+          if (visited.has(key)) continue;
+          visited.add(key);
+        } catch {
+          continue;
+        }
+      }
+
+      const relDisplay = node.relPrefix ? `${node.relPrefix}/${item.ent.name}` : item.ent.name;
+      const line = `${indent}${relDisplay}${isDir ? "/" : ""}`;
+      if (currentChars + line.length + 1 > TREE_MAX_CHARS) {
+        truncatedByChars = true;
+        break;
+      }
+
+      treeLines.push(line);
+      currentChars += line.length + 1;
+      emittedEntries++;
+      dirShown++;
+
+      if (isDir && node.level < clampedDepth) {
+        queue.push({ dir: realTarget, relPrefix: relDisplay, level: node.level + 1 });
+      }
+    }
+
+    if (dirHidden > 0 && !truncatedByChars) {
+      const marker = `${indent}(+${dirHidden} more in ${node.relPrefix || "."})`;
+      if (currentChars + marker.length + 1 <= TREE_MAX_CHARS) {
+        treeLines.push(marker);
+        currentChars += marker.length + 1;
+      }
+    }
+  }
+
+  const flags: string[] = [];
+  if (truncatedByEntries) flags.push(`max_entries=${clampedMaxEntries} reached`);
+  if (truncatedByChars) flags.push(`char_cap=${TREE_MAX_CHARS} reached`);
+  if (skippedIgnored > 0) flags.push(`ignored=${skippedIgnored}`);
+  if (skippedSymlinks > 0) flags.push(`skipped_symlinks=${skippedSymlinks}`);
+
+  const header = `Directory Tree: ${rootDir} (depth=${clampedDepth}, entries=${emittedEntries}${flags.length > 0 ? `, ${flags.join(", ")}` : ""})`;
+  return `${header}\n${treeLines.join("\n")}`;
 }
 
 function sha256Hex(content: string | Buffer): string {
@@ -56,6 +277,9 @@ export async function handleFsRead(ctx: FsToolsContext, input: FsReadInput): Pro
   }
 
   if (stat.isDirectory()) {
+    if (input.depth !== undefined && input.depth > 1) {
+      return renderDirectoryTree(ctx, filePath, input.depth, input.max_entries ?? 200);
+    }
     const entries = await fsp.readdir(filePath, { withFileTypes: true });
     const formatted = entries
       .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))

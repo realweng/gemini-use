@@ -73,6 +73,7 @@ export interface GitInspectOptions {
   includeDiff?: boolean;
   staged?: boolean;
   base?: string;
+  commit?: string;
   logCount?: number;
   paths?: string[];
   excludeLockfiles?: boolean;
@@ -87,11 +88,82 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
   const excludeLockfiles = options.excludeLockfiles ?? true;
   const logCount = Math.max(0, Math.min(options.logCount ?? 5, 30));
 
+  if (options.commit && (staged || options.base)) {
+    throw new AppError(
+      "INVALID_INPUT",
+      "commit cannot be combined with staged=true or base; specify one mode."
+    );
+  }
+
   if (staged && options.base) {
     throw new AppError(
       "INVALID_INPUT",
       "staged=true and base cannot be combined; specify one or the other."
     );
+  }
+
+  const userPaths: string[] = [];
+  if (options.paths) {
+    for (const p of options.paths) {
+      userPaths.push(resolveRepoRelativePath(options.workdir, repoRoot, p));
+    }
+  }
+
+  // Single-commit inspection mode (git show)
+  if (options.commit) {
+    assertSafeGitArg(options.commit, "commit");
+    const rawRef = options.commit.trim();
+    if (rawRef.includes("..")) {
+      throw new AppError(
+        "INVALID_INPUT",
+        `Commit range syntax ("..") is not allowed in commit: "${options.commit}".`
+      );
+    }
+    let resolvedSha: string;
+    try {
+      const { stdout } = await runGit(repoRoot, [
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        `${rawRef}^{commit}`,
+      ]);
+      resolvedSha = stdout.trim();
+      if (!/^[0-9a-f]{40,64}$/i.test(resolvedSha)) {
+        throw new Error("unexpected sha");
+      }
+    } catch {
+      throw new AppError("INVALID_INPUT", `Invalid Git commit revision: "${options.commit}"`);
+    }
+
+    const pathspecArgs: string[] = ["--"];
+    if (userPaths.length > 0) {
+      pathspecArgs.push(...userPaths);
+    } else {
+      pathspecArgs.push(".");
+      if (excludeLockfiles) {
+        pathspecArgs.push(...DEFAULT_LOCKFILE_EXCLUDES);
+      }
+    }
+
+    const showArgs = [
+      "show",
+      "--no-color",
+      "--no-show-signature",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--stat",
+      ...(includeDiff ? ["--patch"] : []),
+      "-m",
+      "--first-parent",
+      "--end-of-options",
+      resolvedSha,
+      ...pathspecArgs,
+    ];
+    const { stdout: showRaw } = await runGit(repoRoot, showArgs, 20_000);
+    const commitCap = Math.min(options.maxOutputChars ?? 12_000, 12_000);
+    const buf = new BoundedOutputBuffer(commitCap, options.headRatio ?? 0.2);
+    buf.append(`Repository: ${repoRoot}\nCommit: ${resolvedSha}\n${showRaw.trim() || "(no output)"}`);
+    return buf.render();
   }
 
   let verifiedBase: string | undefined;
@@ -102,13 +174,6 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
       verifiedBase = options.base.trim();
     } catch {
       throw new AppError("INVALID_INPUT", `Invalid Git revision for base: "${options.base}"`);
-    }
-  }
-
-  const userPaths: string[] = [];
-  if (options.paths) {
-    for (const p of options.paths) {
-      userPaths.push(resolveRepoRelativePath(options.workdir, repoRoot, p));
     }
   }
 

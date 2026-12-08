@@ -2,9 +2,9 @@
 
 [English](./README.md) | **简体中文**
 
-**`gemini-use` 是专为 Gemini App 打造的跨平台（macOS / Linux / Windows）统一本地开发 MCP 运行时网关**（同时兼容其他标准 MCP 客户端）。
+**`gemini-use` 是为 Gemini App 打造的本地「义肢」Agent MCP 运行时**——一套跨平台（macOS / Linux / Windows）的本地执行躯干，让 Gemini App（及任意 MCP 客户端）真正拥有在宿主机上独立闭环工作的双手。
 
-它把文件读写、流式代码检索、持久化终端、Git 安全快照与并行 Worktree、多 Agent CLI/HTTP/ACP 编排以及下游 MCP 聚合全部收敛到单一入口，让 Gemini App 像原生使用 `agy`、Claude Code 或 Codex 一样流畅操控本地开发环境。
+无需拼装一堆零散的 MCP 服务或反复授权目录，`gemini-use` 将全部本地开发能力收敛为单一入口：带 `realpath` 守卫的文件与目录树探索、带 LIFO 回滚的两阶段原子批量编辑、持久化终端与托管后台开发服务、零 stash 污染的 Git 快照与并行 Worktree、可执行本地 `~/.agents` 技能体系、多 Agent CLI/HTTP/ACP 编排（`agy`、Claude Code、Codex、Kimi、Aider、OpenCode、`t3code`），以及下游 MCP 聚合代理。
 
 ## 架构总览与交互流程
 
@@ -88,20 +88,24 @@ sequenceDiagram
 - **SQLite 持久化与有界日志（`src/runtime/`）**：采用 Node 内置 `node:sqlite` 落盘任务状态，重启时自动对账僵尸进程（macOS/Linux 用 `ps`，Windows 用 `tasklist`）并按 TTL 清理过期记录与 `.jsonl` 日志；内存预览采用 `20% 头 + 80% 尾` 字符缓冲防止 OOM。
 - **下游 MCP 聚合网关（`src/mcp-proxy/`）**：在 `config.yaml` 的 `mcpServers` 中统一声明外部 stdio 或 Streamable HTTP MCP，自动以 `<serverId>__<toolName>` 命名空间暴露，支持 `allowTools`/`denyTools` 通配符过滤（`deny` 优先）与统一审计日志。
 
-## 内置 21 个工具一览
+## 内置 25 个工具一览
 
 | 分类 | 工具名 | 作用 |
 | :--- | :--- | :--- |
-| **文件与检索** | `fs_read` | 带行号与 `sha256` 读文件（拒二进制、`>2MB` 流式读）或列目录 |
+| **文件与检索** | `fs_read` | 带行号与 `sha256` 读文件（拒二进制、`>2MB` 流式读）、列目录或有界 BFS 目录树（`depth` 1–4） |
 | | `fs_read_many` | 单次批量读取最多 20 个文件/目录（支持 `full` 全文或 `outline` 符号大纲模式） |
-| | `repo_gather` | 一次弹窗完成发现：单次聚合 Git 状态、代码搜索与匹配文件大纲读取 |
+| | `repo_gather` | 一次弹窗完成发现：单次聚合 Git 状态、去重且带随机 nonce 包裹的仓库指令、代码搜索与大纲读取 |
 | | `fs_edit` | 原子精准替换 / 创建 / 覆写，支持 `expected_hash` 乐观锁与 `dry_run` |
-| | `fs_batch_edit` | 两阶段原子批量编辑（支持 `replace`/`patch`/`create`/`overwrite`），带仓外 Git 快照、内联 `verify_cmds` 与失败回滚 |
+| | `fs_batch_edit` | 两阶段原子批量编辑（支持 `replace`/`patch`/`create`/`overwrite`/单文件 `delete`/`rename`），带仓外 Git 快照、同卷 LIFO 回滚与内联 `verify_cmds` |
 | | `fs_search` | 流式 `ripgrep` 内容或文件名检索，全局上限截断 |
-| **持久化终端** | `shell_exec` | 跨平台按 `session_id` 保持 `cwd`，支持进程树超时清理 |
+| **终端与进程** | `shell_exec` | 跨平台按 `session_id` 保持 `cwd`，支持进程树超时清理 |
 | | `shell_batch` | 单次授权按序执行最多 10 条 Shell 命令（共享 `cwd`，默认遇错即停） |
+| | `process_inspect` | 只读查看托管后台进程（`list` / 环回探活 `status` / 磁盘游标增量 `logs`） |
+| | `process_control` | 启动、停止、重启跨会话后台服务（1h 空闲自动回收、环回就绪探活与 macOS 钥匙串模式回显） |
+| **本地技能** | `skill_inspect` | 只读检索与分页读取本地 `~/.agents` 技能（跳过 `.disabled-*`、支持 `@scope` 与大文件 TOC） |
+| | `skill_run` | 无 Shell `execFile` 执行 `<skillDir>/scripts/*` 脚本（`realpath` 校验与环境变量族剥离） |
 | **Git 安全网** | `git_diff` | 输出 `git status`、`diff --stat` 与有界 diff |
-| | `git_inspect` | 单次只读 Git 聚合视图（分支、status、最近 log、diff stat 与默认排除 lockfile 的 diff） |
+| | `git_inspect` | 单次只读 Git 聚合视图（分支、status、最近 log、diff stat、排除 lockfile 的 diff，或单提交 `commit` 详情） |
 | | `git_stage_and_commit` | 单次本地结构化提交（可选建分支、暂存并提交，不含 `push`/`reset`） |
 | | `git_checkpoint` | 基于临时索引捕获 tracked + untracked 快照（不污染 stash） |
 | | `git_rollback` | 回滚到指定快照，严格保留 `.env` 等 `.gitignore` 文件 |

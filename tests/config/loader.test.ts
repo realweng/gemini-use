@@ -93,4 +93,25 @@ describe("config loader", () => {
     const repoCfgWithEnv = loadRepoConfig(repo, { GEMINI_USE_MAX_OUTPUT_CHARS: "40000" });
     expect(repoCfgWithEnv.maxOutputChars).toBeUndefined();
   });
+
+  it("distinguishes omitted skills.roots (defaults to ~/.agents) from explicit empty [] and blocks skills/processes in repo config", () => {
+    const dir = makeTmpDir();
+    const defaultCfg = loadGlobalConfig({ configPath: path.join(dir, "missing.yaml"), cwd: dir, env: {} });
+    expect(defaultCfg.skills.roots).toEqual([path.join(os.homedir(), ".agents")]);
+
+    const disabledFile = path.join(dir, "disabled.yaml");
+    fs.writeFileSync(disabledFile, "skills:\n  roots: []\n", "utf8");
+    const disabledCfg = loadGlobalConfig({ configPath: disabledFile, cwd: dir, env: {} });
+    expect(disabledCfg.skills.roots).toEqual([]);
+
+    const repo = makeTmpDir();
+    fs.writeFileSync(
+      path.join(repo, ".gemini-use.yaml"),
+      "skills:\n  roots: ['/tmp']\nprocesses:\n  maxConcurrent: 99\n",
+      "utf8"
+    );
+    const repoCfg = loadRepoConfig(repo, {});
+    expect((repoCfg as Record<string, unknown>).skills).toBeUndefined();
+    expect((repoCfg as Record<string, unknown>).processes).toBeUndefined();
+  });
 });

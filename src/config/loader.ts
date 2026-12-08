@@ -150,6 +150,8 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
   const fileCfg = readYamlFile(configPath) ?? {};
   const fileRuntime = (fileCfg.runtime ?? {}) as Record<string, unknown>;
   const fileSecurity = (fileCfg.security ?? {}) as Record<string, unknown>;
+  const fileSkills = (fileCfg.skills ?? {}) as Record<string, unknown>;
+  const fileProcesses = (fileCfg.processes ?? {}) as Record<string, unknown>;
   const fileProviders = (fileCfg.providers ?? {}) as Record<string, Record<string, unknown>>;
   const fileWorkspaces = (fileCfg.workspaces ?? {}) as Record<string, unknown>;
   const fileMcpServers = (fileCfg.mcpServers ?? {}) as Record<string, Record<string, unknown>>;
@@ -230,9 +232,26 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
     providers.t3code.dispatchPath = env.GEMINI_USE_T3CODE_DISPATCH_PATH;
   }
 
+  const defaultSkillRoots = [path.join(os.homedir(), ".agents")];
+  let skillRoots: string[] = Array.isArray(fileSkills.roots)
+    ? (fileSkills.roots as string[]).map((r) => path.resolve(expandHome(r)))
+    : defaultSkillRoots;
+
+  if (env.GEMINI_USE_SKILL_ROOTS !== undefined) {
+    const trimmed = env.GEMINI_USE_SKILL_ROOTS.trim();
+    skillRoots =
+      trimmed.length === 0
+        ? []
+        : trimmed
+            .split(path.delimiter)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((s) => path.resolve(expandHome(s)));
+  }
+
   const merged = {
     serverName: typeof fileCfg.serverName === "string" ? fileCfg.serverName : "gemini-use",
-    serverVersion: typeof fileCfg.serverVersion === "string" ? fileCfg.serverVersion : "0.6.0",
+    serverVersion: typeof fileCfg.serverVersion === "string" ? fileCfg.serverVersion : "0.7.0",
     runtime: {
       ...fileRuntime,
       maxOutputChars,
@@ -242,6 +261,13 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
       ...fileSecurity,
       allowedRoots,
       allowAllPaths,
+    },
+    skills: {
+      ...fileSkills,
+      roots: skillRoots,
+    },
+    processes: {
+      ...fileProcesses,
     },
     workspaces: fileWorkspaces,
     providers,

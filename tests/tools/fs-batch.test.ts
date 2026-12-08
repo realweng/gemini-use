@@ -232,4 +232,82 @@ describe("fs_read_many & fs_batch_edit", () => {
     expect(failRes.verification.rolled_back).toBe(true);
     expect(fs.readFileSync(srcFile, "utf8")).toContain("return a + b;");
   });
+
+  it("supports single-file delete/rename, case-only two-hop rename, symlink lstat unlink, .git guard, and non-Git LIFO rollback", async () => {
+    const dir = makeTmpDir();
+    const fileA = path.join(dir, "foo.ts");
+    const fileB = path.join(dir, "remove-me.ts");
+    const targetOutside = path.join(dir, "keep-target.txt");
+    const symFile = path.join(dir, "link.txt");
+    const subDir = path.join(dir, "subdir");
+    fs.mkdirSync(subDir);
+    fs.writeFileSync(fileA, "export const x = 1;\n", "utf8");
+    fs.writeFileSync(fileB, "export const bye = true;\n", "utf8");
+    fs.writeFileSync(targetOutside, "KEEP_ME\n", "utf8");
+    fs.symlinkSync(targetOutside, symFile);
+    fs.writeFileSync(path.join(dir, ".gitignore"), "dist/\n", "utf8");
+
+    const pathGuard = new PathGuard([dir]);
+    const shellRunner = new ShellRunner({ pathGuard, maxOutputChars: 30_000, headRatio: 0.2 });
+    const ctx = { pathGuard, maxOutputChars: 30_000, headRatio: 0.2, shellRunner };
+
+    // Reject directory delete & rename
+    await expect(
+      handleFsBatchEdit(ctx, { auto_checkpoint: false, edits: [{ path: subDir, mode: "delete" }] })
+    ).rejects.toThrow(/directory/);
+    await expect(
+      handleFsBatchEdit(ctx, {
+        auto_checkpoint: false,
+        edits: [{ path: subDir, mode: "rename", new_path: path.join(dir, "subdir2") }],
+      })
+    ).rejects.toThrow(/directory/);
+
+    // Dry-run renders DELETE / RENAME summaries
+    const dryOut = await handleFsBatchEdit(ctx, {
+      dry_run: true,
+      edits: [
+        { path: fileA, mode: "rename", new_path: path.join(dir, "Foo.ts") },
+        { path: fileB, mode: "delete" },
+      ],
+    });
+    expect(dryOut).toContain("RENAME");
+    expect(dryOut).toContain("DELETE");
+
+    // Case-only rename + follow-up replace on new casing + symlink unlink (target preserved!) + .gitignore allowed
+    const okOut = JSON.parse(
+      await handleFsBatchEdit(ctx, {
+        auto_checkpoint: false,
+        edits: [
+          { path: fileA, mode: "rename", new_path: path.join(dir, "Foo.ts") },
+          { path: path.join(dir, "Foo.ts"), mode: "replace", old_text: "x = 1", new_text: "x = 2" },
+          { path: symFile, mode: "delete" },
+          { path: path.join(dir, ".gitignore"), mode: "replace", old_text: "dist/", new_text: "dist/\ncoverage/" },
+        ],
+      })
+    );
+    expect(okOut.ok).toBe(true);
+    expect(fs.readdirSync(dir)).toContain("Foo.ts");
+    expect(fs.readFileSync(path.join(dir, "Foo.ts"), "utf8")).toContain("x = 2");
+    expect(fs.existsSync(symFile)).toBe(false);
+    expect(fs.readFileSync(targetOutside, "utf8")).toBe("KEEP_ME\n");
+
+    // Non-Git LIFO staging rollback on verify_cmds failure restores deleted & renamed files
+    const rbOut = JSON.parse(
+      await handleFsBatchEdit(ctx, {
+        auto_checkpoint: false,
+        edits: [
+          { path: fileB, mode: "delete" },
+          { path: path.join(dir, "Foo.ts"), mode: "rename", new_path: path.join(dir, "Bar.ts") },
+        ],
+        verify_cmds: ["exit 1"],
+        verify_cwd: dir,
+        rollback_on_verify_fail: true,
+      })
+    );
+    expect(rbOut.ok).toBe(false);
+    expect(rbOut.verification.rolled_back).toBe(true);
+    expect(fs.readFileSync(fileB, "utf8")).toContain("bye = true");
+    expect(fs.existsSync(path.join(dir, "Foo.ts"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, "Bar.ts"))).toBe(false);
+  });
 });

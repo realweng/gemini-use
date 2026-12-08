@@ -1,38 +1,38 @@
 ---
 name: gemini-use-routing
-description: Route local software development tasks through gemini-use by choosing between direct atomic tools (fs_read, fs_edit, fs_search, shell_exec), checkpoint-isolated delegation (git_checkpoint, agent_run, git_rollback), parallel worktree delegation (isolation worktree, git_worktree_list, git_worktree_apply, git_worktree_cleanup), and downstream MCP proxy tools (mcp_proxy_status, mcp_proxy_call). Use whenever reading, searching, editing, testing, debugging, or refactoring code in a local repository with gemini-use connected.
+description: Route local software development tasks between Gemini App native file tools and gemini-use MCP tools (unsandboxed shell_exec, cross-repo fs_*, git_checkpoint/git_rollback, parallel git_worktree_*, multi-agent agent_run, and mcp_proxy_*). Use whenever reading, searching, editing, testing, debugging, or refactoring code in a local repository with gemini-use connected.
 ---
 # Gemini Use Routing
 
-Choose the fastest, safest execution path in `gemini-use`: handle small, well-scoped inspections and edits directly with atomic tools, use `checkpoint` isolation for single sequential agent tasks, use `worktree` isolation when running parallel or speculative agent tasks in the same repository, and use `mcp_proxy_*` for aggregated downstream MCP tools.
+Choose the fastest, lowest-friction execution path for local coding in Gemini App: prefer Gemini App's built-in file tools inside already-connected folders to avoid unnecessary MCP approval prompts, and use `gemini-use` for unsandboxed shell commands, cross-repo access, Git safety nets, parallel worktrees, multi-agent delegation, and downstream MCP tools.
 
 ## When to Use
 
-- Working on any local codebase (macOS, Linux, or Windows) where `gemini-use` tools are available.
-- Deciding whether to edit files directly in Gemini App or delegate execution to `agy`, `claude`, `codex`, `kimi`, `opencode` (ACP), `aider`, or `t3code`.
+- Working on any local codebase (macOS, Linux, or Windows) where `gemini-use` is connected.
+- Deciding between Gemini App native file tools, `gemini-use` atomic tools, or delegating to `agy`, `claude`, `codex`, `kimi`, `opencode` (ACP), `aider`, or `t3code`.
+- Running commands that require host Keychain, TLS, SSH, `gh`, Docker, or network access outside Gemini App's sandbox.
 - Running multiple coding agents concurrently in the same Git repository without file conflicts.
-- Calling external MCP servers aggregated behind `gemini-use`.
 
 ## Decision Rule
 
-Pick the lightest path that avoids unnecessary cloud round-trips while keeping changes reversible and conflict-free:
+Pick the lightest path with minimal confirmation prompts while keeping changes reversible and conflict-free:
 
 | Task Scope | Route | Why |
 | :--- | :--- | :--- |
-| Inspect code, trace symbols, read logs, check diff | Direct (`fs_search`, `fs_read`, `git_diff`) | Read-only and immediate; zero sub-agent startup overhead. |
-| Single-file or 2-3 small targeted edits, quick test/build command | Direct (`fs_read` -> `fs_edit` -> `shell_exec`) | Keeps full context in Gemini App with 1-2 tool turns. |
-| Single multi-file refactor or iterative compile/test/fix loop | Delegate with `isolation: "checkpoint"` (`agent_run` -> `agent_status` -> `git_diff`) | Runs fast locally in the main working tree with instant `git_rollback` safety. |
-| Parallel agent tasks in the same repo, or high-risk / speculative experiments | Delegate with `isolation: "worktree"` (`agent_run` -> `agent_status` -> `git_worktree_apply` or `git_worktree_cleanup`) | Isolates each agent on its own `gemini-use/wt/<taskId>` branch and directory so concurrent writes never collide. |
-| External services (GitHub, DB, Browser) mounted behind `gemini-use` | Proxy (`mcp_proxy_status` -> `<serverId>__<toolName>` or `mcp_proxy_call`) | Reuses one centralized downstream MCP connection with wildcard filtering and audit logging. |
+| Inspect, search, or make small edits inside an **already-connected folder** | **Gemini App native file tools** (`view_file`, `grep_search`, `replace_file_content`, `write_to_file`) | Built-in and zero extra MCP approval prompts for routine single-repo edits. |
+| Read/search/edit files in **unconnected repos**, cross-repo workspaces, worktree dirs, or files needing `expected_hash` / `dry_run` / `>2MB` streaming | **`gemini-use` FS tools** (`fs_search`, `fs_read`, `fs_edit`) | Reaches all configured `allowedRoots` without manually attaching folders per chat. |
+| Run build/test commands, `gh`, SSH, Keychain, Docker, or network commands | **`gemini-use` `shell_exec`** (prefer Daemon + `--bridge` mode) | Runs outside Gemini App's sandbox with persistent per-session `cwd` in SQLite. |
+| Single multi-file refactor or iterative compile/test/fix loop | **`gemini-use` `agent_run` (`isolation: "checkpoint"`)** -> `agent_status` -> `git_diff` | One approval delegates the entire edit-test-fix loop locally with instant `git_rollback` safety. |
+| Parallel agent tasks in the same repo, or high-risk / speculative experiments | **`gemini-use` `agent_run` (`isolation: "worktree"`)** -> `agent_status` -> `git_worktree_apply` or `git_worktree_cleanup` | Isolates each agent on its own `gemini-use/wt/<taskId>` branch and directory so concurrent writes never collide. |
+| External services (GitHub, DB, Browser) mounted behind `gemini-use` | **`gemini-use` Proxy** (`mcp_proxy_status` -> `<serverId>__<toolName>` or `mcp_proxy_call`) | Reuses one centralized downstream MCP connection with wildcard filtering and audit logging. |
 
 ## Steps
 
-### Path A: Direct Atomic Execution
+### Path A: Direct Small Edits (Connected vs. Cross-Repo)
 
-1. Locate files and lines with `fs_search` before opening files.
-2. Read the exact target range with `fs_read` and note the returned `sha256`.
-3. Apply minimal edits with `fs_edit`, passing `expected_hash` to prevent silent overwrites. Use `dry_run: true` first on sensitive configs or scripts.
-4. Verify with `shell_exec` (reuse `session_id` per repo to preserve `cwd`) and inspect `git_diff`.
+1. If the target file is inside a folder already connected to this Gemini App chat, read and edit directly with Gemini App's native file tools.
+2. If the file is outside connected folders (or inside a `gemini-use` worktree), locate it with `fs_search`, read with `fs_read` (noting `sha256`), and edit with `fs_edit` passing `expected_hash`.
+3. Run builds, tests, or host CLI commands (`gh`, `git`, `docker`) through `gemini-use` `shell_exec` (reuse `session_id` per repo to keep `cwd` persisted in SQLite), and review changes with `git_diff`.
 
 ### Path B: Single Agent Delegation (`checkpoint`)
 
@@ -55,4 +55,4 @@ Pick the lightest path that avoids unnecessary cloud round-trips while keeping c
 - Avoid calling `fs_edit` without reading first: `expected_hash` mismatches return `HASH_MISMATCH` with `current_hash`, signaling you must re-read before retrying.
 - For files larger than 2 MB, `fs_read` streams and returns `sha256: null`; omit `expected_hash` or narrow the edit.
 - Prefer `git_checkpoint` + `git_rollback` over destructive `git reset --hard` or `git clean -fdx` in `shell_exec`, because `git_rollback` preserves `.gitignore` files such as `.env`.
-- If running `gemini-use` in standalone stdio mode and `shell_exec` loses `cwd` across turns (when the host restarts stdio), pass explicit `cwd` or switch to persistent Daemon + `--bridge` mode.
+- On macOS, run `gemini-use` in Daemon (`npm run daemon`) + `--bridge` mode whenever `shell_exec` needs Login Keychain, system TLS, `gh`, or SSH access outside Gemini App's Seatbelt sandbox.

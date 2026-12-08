@@ -151,6 +151,63 @@ describe("SkillRegistry & skill_inspect / skill_run", () => {
       expect(runOut).toContain("exit_code=0");
       expect(runOut).toContain("ARG=hello; touch SHOULD_NOT_RUN");
       expect(fs.existsSync(path.join(workspace, "SHOULD_NOT_RUN"))).toBe(false);
+
+      // Non-zero exit with >6KB stdout & >4KB stderr must still return valid parseable JSON envelope
+      const loudFail = path.join(scriptsDir, "loud-fail.sh");
+      fs.writeFileSync(
+        loudFail,
+        `#!/bin/sh\nawk 'BEGIN { for (i=0; i<8000; i++) printf "O" }'\nawk 'BEGIN { for (i=0; i<6000; i++) printf "E" }' >&2\nexit 2\n`,
+        { mode: 0o755 }
+      );
+      const failOut = await handleSkillRun(ctx, {
+        skill: "runner-demo",
+        script: "loud-fail.sh",
+        cwd: workspace,
+      });
+      const parsedFail = JSON.parse(failOut) as {
+        ok: boolean;
+        exit_code: number;
+        stdout_truncated: boolean;
+        stderr_truncated: boolean;
+        stdout: string;
+        stderr: string;
+      };
+      expect(parsedFail.ok).toBe(false);
+      expect(parsedFail.exit_code).toBe(2);
+      expect(parsedFail.stdout_truncated).toBe(true);
+      expect(parsedFail.stderr_truncated).toBe(true);
+      expect(parsedFail.stdout.length).toBeLessThanOrEqual(6_200);
+      expect(parsedFail.stderr.length).toBeLessThanOrEqual(4_200);
+
+      // Non-executable Windows script on POSIX exercises spawnError -> INTERNAL_ERROR path
+      const ps1File = path.join(scriptsDir, "win-only.ps1");
+      fs.writeFileSync(ps1File, "Write-Output 'hi'\n", "utf8");
+      await expect(
+        handleSkillRun(ctx, { skill: "runner-demo", script: "win-only.ps1", cwd: workspace })
+      ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
     }
-  });
+
+    // Unknown skill throws SKILL_NOT_FOUND
+    await expect(
+      handleSkillInspect(ctx, { action: "read", skill: "nonexistent-skill" })
+    ).rejects.toMatchObject({ code: "SKILL_NOT_FOUND" });
+
+    // CRLF normalization, offset/limit pagination, and cache invalidation on SKILL.md size change
+    const crlfPath = path.join(skillDir, "SKILL.md");
+    fs.writeFileSync(
+      crlfPath,
+      "---\r\nname: runner-demo\r\ndescription: v2 updated\r\n---\r\nline1\r\nline2\r\nline3\r\n",
+      "utf8"
+    );
+    await skillRegistry.refresh(true);
+    const updatedList = await handleSkillInspect(ctx, { action: "list" });
+    expect(updatedList).toContain("v2 updated");
+    const pageOut = await handleSkillInspect(ctx, {
+      action: "read",
+      skill: "runner-demo",
+      offset: 0,
+      limit: 40,
+    });
+    expect(pageOut).not.toContain("\r");
+  }, 15_000);
 });

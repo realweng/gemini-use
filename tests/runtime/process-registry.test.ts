@@ -183,4 +183,107 @@ srv.listen(${port}, "127.0.0.1", () => {
     expect(st.record?.status).toBe("stopped");
     expect(st.record?.stop_reason).toBe("idle_ttl_expired");
   });
+
+  it("enforces maxConcurrent, case-insensitive id collision, fast-fail on early exit, post-wake grace, and startup orphan reconciliation", async () => {
+    const dir = makeTmpDir();
+    const stateDir = path.join(dir, "state");
+    const store = new TaskStore(stateDir);
+    const registry = new ProcessRegistry({
+      store,
+      pathGuard: new PathGuard([dir]),
+      stateDir,
+      isDaemonMode: true,
+      maxConcurrent: 1,
+      defaultIdleTtlMinutes: 1,
+    });
+    cleanups.push(async () => {
+      await registry.shutdown();
+      store.close();
+    });
+    await registry.init();
+
+    // Seed a dead-PID running process directly in SQLite and verify init() reconciles it
+    store.reserveProcessForStart(
+      {
+        id: "ghost-srv",
+        pid: 999999,
+        pgid: 999999,
+        start_time: null,
+        cwd: dir,
+        command: process.execPath,
+        args_json: "[]",
+        cmd_fingerprint: process.execPath,
+        health_check: null,
+        idle_ttl_ms: 60_000,
+        log_path: path.join(stateDir, "processes", "ghost-srv.log"),
+        status: "running",
+        stop_reason: null,
+        started_at: Date.now() - 10_000,
+        last_active_at: Date.now() - 10_000,
+        stopped_at: null,
+      },
+      5,
+      false
+    );
+    await registry.init();
+    const ghost = store.getProcess("ghost-srv");
+    expect(ghost?.status).not.toBe("running");
+
+    // Start 1 long-running process
+    await registry.start({
+      id: "svc-one",
+      command: process.execPath,
+      args: ["-e", "setInterval(() => {}, 1000)"],
+      cwd: dir,
+    });
+
+    // List & status actions via MCP tool handler
+    const listJson = JSON.parse(await handleProcessInspect({ processRegistry: registry }, { action: "list" }));
+    expect(listJson.processes.some((p: { id: string }) => p.id === "svc-one")).toBe(true);
+    const statusJson = JSON.parse(
+      await handleProcessInspect({ processRegistry: registry }, { action: "status", id: "svc-one" })
+    );
+    expect(statusJson.record.status).toBe("running");
+
+    // Case-insensitive collision rejects SVC-ONE while svc-one is running
+    await expect(
+      registry.start({
+        id: "SVC-ONE",
+        command: process.execPath,
+        args: ["-e", "setInterval(() => {}, 1000)"],
+        cwd: dir,
+      })
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
+
+    // Second distinct process hits maxConcurrent=1
+    await expect(
+      registry.start({
+        id: "svc-two",
+        command: process.execPath,
+        args: ["-e", "setInterval(() => {}, 1000)"],
+        cwd: dir,
+      })
+    ).rejects.toMatchObject({ code: "PROCESS_LIMIT_REACHED" });
+
+    // Post-wake >90s time jump grants grace instead of immediately reaping
+    const now = Date.now();
+    store.updateProcess("svc-one", { last_active_at: now - 120_000 });
+    const reapedOnWake = await registry.sweepIdleProcesses(now + 120_000);
+    expect(reapedOnWake).not.toContain("svc-one");
+
+    await registry.stop("svc-one");
+
+    // Early-exit child aborts health_check probe fast (does not wait full 10s ready_timeout_ms)
+    const t0 = Date.now();
+    const earlyExit = await registry.start({
+      id: "crash-fast",
+      command: process.execPath,
+      args: ["-e", "process.exit(1)"],
+      cwd: dir,
+      health_check: "tcp:1",
+      ready_timeout_ms: 10_000,
+    });
+    expect(Date.now() - t0).toBeLessThan(4_000);
+    expect(earlyExit.health?.healthy).toBe(false);
+  }, 15_000);
 });

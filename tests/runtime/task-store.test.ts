@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { TaskStore } from "../../src/runtime/task-store.js";
 
@@ -77,6 +78,91 @@ describe("TaskStore (node:sqlite)", () => {
     expect(store.get("t3-1")).toBeNull();
     expect(fs.existsSync(httpLog)).toBe(false);
     expect(store.get("cli-dead")).not.toBeNull();
+
+    store.close();
+  });
+
+  it("migrates legacy v0.6.0 SQLite DB (user_version=0) additively to v2 and enforces reserveProcessForStart case collision", () => {
+    const dir = makeTmpDir();
+    const dbPath = path.join(dir, "tasks.db");
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE tasks (
+        task_id TEXT PRIMARY KEY,
+        provider_id TEXT NOT NULL,
+        transport TEXT NOT NULL,
+        workdir TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL,
+        pid INTEGER,
+        pgid INTEGER,
+        process_cmd TEXT,
+        external_id TEXT,
+        session_id TEXT,
+        checkpoint_id TEXT,
+        worktree_path TEXT,
+        worktree_branch TEXT,
+        exit_code INTEGER,
+        log_path TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER
+      );
+      INSERT INTO tasks (task_id, provider_id, transport, workdir, prompt, status, log_path, started_at)
+      VALUES ('legacy-1', 'agy', 'cli', '/tmp', 'old task', 'completed', '/tmp/a.jsonl', 1000);
+    `);
+    legacy.close();
+
+    const store = new TaskStore(dir);
+    expect(store.get("legacy-1")?.prompt).toBe("old task");
+
+    const reserved = store.reserveProcessForStart(
+      {
+        id: "dev-api",
+        pid: null,
+        pgid: null,
+        start_time: null,
+        cwd: dir,
+        command: "node",
+        args_json: "[]",
+        cmd_fingerprint: "node",
+        health_check: null,
+        idle_ttl_ms: 60_000,
+        log_path: path.join(dir, "dev-api.log"),
+        status: "running",
+        stop_reason: null,
+        started_at: Date.now(),
+        last_active_at: Date.now(),
+        stopped_at: null,
+      },
+      2,
+      false
+    );
+    expect(reserved.reserved).toBe(true);
+
+    const collision = store.reserveProcessForStart(
+      {
+        id: "DEV-API",
+        pid: null,
+        pgid: null,
+        start_time: null,
+        cwd: dir,
+        command: "node",
+        args_json: "[]",
+        cmd_fingerprint: "node",
+        health_check: null,
+        idle_ttl_ms: 60_000,
+        log_path: path.join(dir, "DEV-API.log"),
+        status: "running",
+        stop_reason: null,
+        started_at: Date.now(),
+        last_active_at: Date.now(),
+        stopped_at: null,
+      },
+      2,
+      false
+    );
+    expect(collision.reserved).toBe(false);
+    expect(collision.reason).toBe("case_collision");
 
     store.close();
   });

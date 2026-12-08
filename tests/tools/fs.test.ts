@@ -115,4 +115,17 @@ describe("fs_read & fs_edit", () => {
     expect(tree).not.toContain("secret.txt");
     expect(tree).toContain("skipped_symlinks=");
   });
+
+  it("streams files larger than 2MB line-by-line with sha256: null", async () => {
+    const { dir, ctx } = makeCtx();
+    const bigFile = path.join(dir, "big.log");
+    // ~2.2 MB file (~22,000 lines of 100 chars)
+    const chunk = `${"x".repeat(99)}\n`;
+    const lines = Array.from({ length: 23_000 }, (_, i) => (i === 9 ? "LINE_TEN_MARKER\n" : chunk)).join("");
+    fs.writeFileSync(bigFile, lines, "utf8");
+
+    const out = await handleFsRead(ctx, { path: bigFile, start_line: 8, end_line: 12 });
+    expect(out).toContain("sha256: null");
+    expect(out).toContain("LINE_TEN_MARKER");
+  });
 });

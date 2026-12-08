@@ -309,5 +309,13 @@ describe("fs_read_many & fs_batch_edit", () => {
     expect(fs.readFileSync(fileB, "utf8")).toContain("bye = true");
     expect(fs.existsSync(path.join(dir, "Foo.ts"))).toBe(true);
     expect(fs.existsSync(path.join(dir, "Bar.ts"))).toBe(false);
+
+    // Rename collision with overwrite: false is rejected cleanly
+    await expect(
+      handleFsBatchEdit(ctx, {
+        auto_checkpoint: false,
+        edits: [{ path: fileB, mode: "rename", new_path: path.join(dir, "Foo.ts"), overwrite: false }],
+      })
+    ).rejects.toMatchObject({ code: "ALREADY_EXISTS" });
   });
 });

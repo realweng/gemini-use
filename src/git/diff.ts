@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { AppError } from "../errors.js";
 import { BoundedOutputBuffer } from "../runtime/log-stream.js";
 import { buildSafeEnv } from "../security/command-guard.js";
 import { resolveGitTopLevel } from "./checkpoint.js";
@@ -38,7 +39,14 @@ export async function getGitDiff(options: GitDiffOptions): Promise<string> {
     timeout: 10_000,
   });
 
-  const diffArgs = ["diff"];
+  if (options.base && options.base.trim().startsWith("-")) {
+    throw new AppError(
+      "INVALID_INPUT",
+      `Invalid git base ref "${options.base}": must not start with "-".`
+    );
+  }
+
+  const diffArgs = ["diff", "--no-ext-diff", "--no-textconv"];
   if (options.staged) diffArgs.push("--staged");
   if (options.base) diffArgs.push(options.base);
 

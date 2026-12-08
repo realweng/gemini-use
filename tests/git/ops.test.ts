@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { getGitDiff } from "../../src/git/diff.js";
 import { gitStageAndCommit, inspectGitRepo } from "../../src/git/ops.js";
 
 const tmpDirs: string[] = [];
@@ -115,5 +116,12 @@ describe("git_inspect & git_stage_and_commit", () => {
     await expect(
       inspectGitRepo({ workdir: dir, commit: second.commit_sha, staged: true })
     ).rejects.toThrow(/cannot be combined/i);
+
+    // getGitDiff renders base diff and rejects flag injection in base
+    const diffOut = await getGitDiff({ workdir: dir, base: first.commit_sha });
+    expect(diffOut).toContain("export const v = 2;");
+    await expect(
+      getGitDiff({ workdir: dir, base: "--output=/tmp/pwned" })
+    ).rejects.toMatchObject({ code: "INVALID_INPUT" });
   });
 });

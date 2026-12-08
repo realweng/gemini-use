@@ -157,7 +157,7 @@ providers:
   kimi:
     transport: cli
     command: kimi
-    args: ["--quiet", "-c", "{{prompt}}"]
+    args: ["-p", "{{prompt}}"]
     promptVia: arg
     parser: plain-text
   t3code:

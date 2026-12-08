@@ -2,48 +2,161 @@ import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createMcpServerForRuntime, type RuntimeCore } from "../server.js";
+import { startAdminIpcServer, type AdminIpcServerHandle } from "./admin-ipc.js";
+import { safeEqual } from "./oauth-crypto.js";
+import type { OAuthProvider } from "./oauth-provider.js";
 
 export interface HttpDaemonOptions {
   host?: string;
   port?: number;
   authToken?: string;
+  oauth?: OAuthProvider;
+  stateDir?: string;
 }
 
 interface SessionEntry {
   transport: StreamableHTTPServerTransport;
+  familyId?: string;
   close: () => Promise<void>;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+function isLoopbackAddress(addr?: string): boolean {
+  if (!addr) return false;
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function hasProxyHeaders(req: IncomingMessage): boolean {
+  return Boolean(
+    req.headers["x-forwarded-for"] ||
+      req.headers["x-forwarded-host"] ||
+      req.headers["x-forwarded-proto"] ||
+      req.headers["forwarded"] ||
+      req.headers["cf-connecting-ip"] ||
+      req.headers["tailscale-user-login"]
+  );
+}
+
+function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  actualPort: number,
+  publicHost?: string
+): boolean {
+  if (!hostHeader) return false;
+  const h = hostHeader.trim().toLowerCase();
+  if (publicHost && h === publicHost.toLowerCase()) return true;
+  const allowedLocal = new Set([
+    `localhost:${actualPort}`,
+    `127.0.0.1:${actualPort}`,
+    `[::1]:${actualPort}`,
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+  ]);
+  return allowedLocal.has(h);
+}
+
+const MAX_MCP_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
+
+class BodyReadError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_MCP_BODY_BYTES
+): Promise<unknown> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new BodyReadError(413, "Payload Too Large");
+    }
+    chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return undefined;
-  return JSON.parse(raw);
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new BodyReadError(400, "Invalid JSON request body");
+  }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { "Content-Type": "application/json" });
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>
+): void {
+  res.writeHead(status, { "Content-Type": "application/json", ...extraHeaders });
   res.end(JSON.stringify(body));
 }
 
 export async function startHttpDaemon(
   core: RuntimeCore,
   options: HttpDaemonOptions = {}
-): Promise<{ server: http.Server; url: string; close: () => Promise<void> }> {
-  const host = options.host ?? process.env.GEMINI_USE_HOST ?? "localhost";
+): Promise<{
+  server: http.Server;
+  url: string;
+  adminIpcEndpoint?: string;
+  closeFamilySessions: (familyId: string) => void;
+  closeAllOAuthSessions: () => void;
+  close: () => Promise<void>;
+}> {
+  const defaultHost = options.oauth ? "127.0.0.1" : "localhost";
+  const host = options.host ?? process.env.GEMINI_USE_HOST ?? defaultHost;
   const port = options.port ?? Number(process.env.GEMINI_USE_PORT ?? 3847);
   const authToken = options.authToken ?? process.env.GEMINI_USE_AUTH_TOKEN;
+  const oauth = options.oauth;
 
   const sessions = new Map<string, SessionEntry>();
+  let actualPort = port;
+
+  const closeFamilySessions = (familyId: string) => {
+    for (const [sid, entry] of sessions.entries()) {
+      if (entry.familyId === familyId) {
+        sessions.delete(sid);
+        void entry.close().catch(() => {});
+      }
+    }
+  };
+
+  const closeAllOAuthSessions = () => {
+    for (const [sid, entry] of sessions.entries()) {
+      if (entry.familyId) {
+        sessions.delete(sid);
+        void entry.close().catch(() => {});
+      }
+    }
+  };
 
   const httpServer = http.createServer(async (req, res) => {
     try {
-      const urlObj = new URL(req.url ?? "/", `http://${host}:${port}`);
+      // Host header guard against DNS rebinding & Host header injection
+      if (oauth && !isAllowedHostHeader(req.headers.host, actualPort, oauth.publicHost)) {
+        sendJson(res, 421, { error: "Misdirected Request: disallowed Host header." });
+        return;
+      }
+
+      const urlObj = new URL(req.url ?? "/", `http://${host}:${actualPort}`);
+      const isPublicHost =
+        Boolean(oauth) && req.headers.host?.trim().toLowerCase() === oauth!.publicHost;
+      const isDirectLocal =
+        isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req) && !isPublicHost;
 
       if (urlObj.pathname === "/health" && req.method === "GET") {
+        // Minimize /health output for proxied/Funnel requests; keep full identity for local --bridge
+        if (oauth && !isDirectLocal) {
+          sendJson(res, 200, { ok: true });
+          return;
+        }
         sendJson(res, 200, {
           ok: true,
           name: core.config.serverName,
@@ -54,9 +167,53 @@ export async function startHttpDaemon(
         return;
       }
 
-      if (authToken) {
+      // Delegate OAuth discovery & authorization endpoints when OAuth is enabled
+      if (
+        oauth &&
+        (urlObj.pathname.startsWith("/.well-known/oauth-") ||
+          urlObj.pathname.startsWith("/oauth/"))
+      ) {
+        const handled = await oauth.handleRequest(req, res, urlObj);
+        if (handled) return;
+      }
+
+      // Authenticate /mcp (note: Tailscale-User-* headers are explicitly ignored for auth)
+      let authenticatedFamilyId: string | undefined;
+      if (oauth) {
         const authHeader = req.headers.authorization ?? "";
-        if (authHeader !== `Bearer ${authToken}`) {
+        // Allow local unproxied --bridge using static authToken if configured
+        const staticLocalOk =
+          Boolean(authToken) &&
+          isDirectLocal &&
+          authHeader.startsWith("Bearer ") &&
+          safeEqual(authHeader.slice("Bearer ".length).trim(), authToken!);
+
+        if (!staticLocalOk) {
+          const check = oauth.verifyBearerHeader(authHeader);
+          if (!check.valid) {
+            const hasToken = authHeader.startsWith("Bearer ");
+            sendJson(
+              res,
+              401,
+              {
+                error: check.error ?? "invalid_token",
+                error_description: check.errorDescription ?? "Unauthorized",
+              },
+              {
+                "WWW-Authenticate": oauth.getWwwAuthenticateHeader(hasToken),
+                "Cache-Control": "no-store",
+              }
+            );
+            return;
+          }
+          authenticatedFamilyId = check.familyId;
+        }
+      } else if (authToken) {
+        const authHeader = req.headers.authorization ?? "";
+        const provided = authHeader.startsWith("Bearer ")
+          ? authHeader.slice("Bearer ".length).trim()
+          : "";
+        if (!provided || !safeEqual(provided, authToken)) {
           sendJson(res, 401, { error: "Unauthorized" });
           return;
         }
@@ -74,7 +231,14 @@ export async function startHttpDaemon(
         const body = await readJsonBody(req);
 
         if (sessionId && sessions.has(sessionId)) {
-          await sessions.get(sessionId)!.transport.handleRequest(req, res, body);
+          const entry = sessions.get(sessionId)!;
+          if (oauth && entry.familyId !== authenticatedFamilyId) {
+            sendJson(res, 403, {
+              error: "Forbidden: MCP session belongs to a different authenticated principal.",
+            });
+            return;
+          }
+          await entry.transport.handleRequest(req, res, body);
           return;
         }
 
@@ -90,6 +254,7 @@ export async function startHttpDaemon(
           onsessioninitialized: (sid) => {
             sessions.set(sid, {
               transport,
+              familyId: authenticatedFamilyId,
               close: async () => {
                 await transport.close();
                 await mcpServer.close();
@@ -114,14 +279,22 @@ export async function startHttpDaemon(
           sendJson(res, 400, { error: "Missing or invalid mcp-session-id header." });
           return;
         }
-        await sessions.get(sessionId)!.transport.handleRequest(req, res);
+        const entry = sessions.get(sessionId)!;
+        if (oauth && entry.familyId !== authenticatedFamilyId) {
+          sendJson(res, 403, {
+            error: "Forbidden: MCP session belongs to a different authenticated principal.",
+          });
+          return;
+        }
+        await entry.transport.handleRequest(req, res);
         return;
       }
 
       sendJson(res, 405, { error: `Method ${req.method} not allowed.` });
     } catch (err) {
       if (!res.headersSent) {
-        sendJson(res, 500, {
+        const status = err instanceof BodyReadError ? err.status : 500;
+        sendJson(res, status, {
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -137,10 +310,23 @@ export async function startHttpDaemon(
   });
 
   const addr = httpServer.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+  actualPort = typeof addr === "object" && addr ? addr.port : port;
   const url = `http://${host}:${actualPort}/mcp`;
 
+  let adminIpc: AdminIpcServerHandle | undefined;
+  if (oauth) {
+    const stateDir = options.stateDir ?? core.config.runtime.stateDir;
+    adminIpc = await startAdminIpcServer({
+      stateDir,
+      oauth,
+      getActiveSessionCount: () => sessions.size,
+    });
+  }
+
   const close = async () => {
+    if (adminIpc) {
+      await adminIpc.close().catch(() => {});
+    }
     for (const entry of sessions.values()) {
       await entry.close().catch(() => {});
     }
@@ -148,5 +334,12 @@ export async function startHttpDaemon(
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   };
 
-  return { server: httpServer, url, close };
+  return {
+    server: httpServer,
+    url,
+    adminIpcEndpoint: adminIpc?.endpoint,
+    closeFamilySessions,
+    closeAllOAuthSessions,
+    close,
+  };
 }

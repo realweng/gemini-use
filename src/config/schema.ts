@@ -87,7 +87,7 @@ export const WorkspaceConfigSchema = z.object({
 
 export const GlobalConfigSchema = z.object({
   serverName: z.string().default("gemini-use"),
-  serverVersion: z.string().default("0.4.2"),
+  serverVersion: z.string().default("0.5.0"),
   runtime: RuntimeConfigSchema,
   security: SecurityConfigSchema,
   workspaces: z.record(WorkspaceConfigSchema).default({}),

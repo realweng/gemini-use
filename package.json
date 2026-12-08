@@ -1,6 +1,6 @@
 {
   "name": "gemini-use",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "license": "MIT",
   "description": "Unified local development MCP runtime gateway for Gemini App (safe FS, ripgrep search, stateful shell, Git checkpoints/worktrees, progress streaming, Streamable HTTP daemon, ACP adapter, and downstream MCP proxy)",
   "type": "module",

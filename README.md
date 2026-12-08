@@ -88,15 +88,21 @@ sequenceDiagram
 - **Persistence & Bounded Memory (`src/runtime/`)**: Uses Node's built-in `node:sqlite` (`tasks.db`) with startup zombie reconciliation (`ps` on POSIX, `tasklist` on Windows) and TTL cleanup. Live previews use a `20% Head + 80% Tail` character buffer while full structured events stream to `<stateDir>/logs/<taskId>.jsonl`.
 - **Downstream MCP Proxy (`src/mcp-proxy/`)**: Connects external stdio or Streamable HTTP MCP servers declared under `mcpServers`, exposing tools as `<serverId>__<toolName>` with wildcard `allowTools`/`denyTools` (deny wins) and audit logging.
 
-## Built-in Tools (15)
+## Built-in Tools (21)
 
 | Category | Tool | Purpose |
 | :--- | :--- | :--- |
 | **Files & Search** | `fs_read` | Read files with line numbers & `sha256`, or list directories |
+| | `fs_read_many` | Batch read up to 20 files/dirs (`full` or `outline` symbols) with dynamic output budgeting |
+| | `repo_gather` | One-popup discovery: Git status/branch + `rg` search + outline/full reads in 1 call |
 | | `fs_edit` | Atomic search-and-replace / create / overwrite with `expected_hash` & `dry_run` |
+| | `fs_batch_edit` | Two-phase atomic multi-file edit (`replace`/`patch`/`create`/`overwrite`) with out-of-band checkpoint, inline `verify_cmds`, and rollback |
 | | `fs_search` | Streaming `ripgrep` content or filename search with global result cap |
 | **Shell** | `shell_exec` | Cross-platform stateful shell per `session_id` with process-tree cleanup |
+| | `shell_batch` | Run up to 10 ordered shell commands under 1 confirmation (`stop_on_error: true`) |
 | **Git Safety** | `git_diff` | Concise `git status`, `diff --stat`, and bounded unified diff |
+| | `git_inspect` | Single read-only Git snapshot (branch, status, recent log, diff stat & filtered diff) |
+| | `git_stage_and_commit` | Structured local branch creation, staging, and commit in 1 call (no push/reset) |
 | | `git_checkpoint` | Snapshot tracked + untracked files via temporary index (no stash pollution) |
 | | `git_rollback` | Roll back to a checkpoint while keeping ignored files like `.env` |
 | | `git_worktree_list` | List active Git worktrees for a repository |

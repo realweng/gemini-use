@@ -16,6 +16,12 @@ export type ErrorCode =
   | "NOT_GIT_REPO"
   | "UNBORN_HEAD"
   | "CHECKPOINT_NOT_FOUND"
+  | "FORBIDDEN_PATH"
+  | "CROSS_REPO_EDIT"
+  | "SYMLINK_NOT_ALLOWED"
+  | "BATCH_TOO_LARGE"
+  | "CONCURRENT_MODIFICATION"
+  | "BATCH_COMMIT_FAILED"
   | "INTERNAL_ERROR";
 
 export class AppError extends Error {

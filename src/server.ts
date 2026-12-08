@@ -14,10 +14,14 @@ import {
   handleAgentStatusTool,
 } from "./tools/agent.js";
 import { handleFsEdit, handleFsRead } from "./tools/fs.js";
+import { handleFsBatchEdit, handleFsReadMany } from "./tools/fs-batch.js";
+import { handleRepoGather } from "./tools/gather.js";
 import {
   handleGitCheckpoint,
   handleGitDiff,
+  handleGitInspect,
   handleGitRollback,
+  handleGitStageAndCommit,
   handleGitWorktreeApply,
   handleGitWorktreeCleanup,
   handleGitWorktreeList,
@@ -58,6 +62,11 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
     pathGuard,
     maxOutputChars: config.runtime.maxOutputChars,
     headRatio: config.runtime.headRatio,
+  };
+  const batchCtx = {
+    ...sharedCtx,
+    stateDir: config.runtime.stateDir,
+    shellRunner,
   };
   const agentCtx = { config, pathGuard, registry, taskManager };
 
@@ -108,6 +117,111 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
   );
 
   server.tool(
+    "fs_read_many",
+    "Read up to 20 files or directories in a single call with dynamic output budgeting, optional structural outline mode, and sha256 hashes.",
+    {
+      items: z
+        .array(
+          z.object({
+            path: z.string().describe("Absolute path or path relative to primary workspace root."),
+            mode: z.enum(["full", "outline"]).optional().describe("Override read mode for this item."),
+            start_line: z.number().int().positive().optional().describe("1-based starting line number."),
+            end_line: z.number().int().positive().optional().describe("1-based ending line number (inclusive)."),
+            max_lines: z.number().int().positive().optional().describe("Max lines to return (default 250, max 2000)."),
+          })
+        )
+        .min(1)
+        .max(20)
+        .describe("List of files/directories to read in one call."),
+      mode: z.enum(["full", "outline"]).optional().describe("Default read mode: 'full' (default) or 'outline' (top-level symbols + line numbers)."),
+      continue_on_error: z
+        .boolean()
+        .optional()
+        .describe("Continue reading remaining items if one fails (default: true)."),
+    },
+    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async (args) => {
+      try {
+        return toMcpOk(await handleFsReadMany(sharedCtx, args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "fs_batch_edit",
+    "Two-phase atomic multi-file edit (up to 30 edits, supporting exact replace, unified-diff patch, create, overwrite) with out-of-band Git checkpointing, CRLF preservation, optional inline verify_cmds, and rollback.",
+    {
+      edits: z
+        .array(
+          z.object({
+            path: z.string().describe("Target file path."),
+            mode: z.enum(["replace", "create", "overwrite", "patch"]).optional().describe("Edit mode (default: replace)."),
+            old_text: z.string().optional().describe("Exact non-empty text to replace when mode='replace'."),
+            new_text: z.string().optional().describe("Replacement text, full file content, or unified diff when mode='patch'."),
+            patch: z.string().optional().describe("Unified diff hunks (@@ -line +line @@) when mode='patch'."),
+            replace_all: z.boolean().optional().describe("Replace all occurrences when mode='replace'."),
+            expected_hash: z.string().optional().describe("Optional sha256 from fs_read/fs_read_many for optimistic locking."),
+          })
+        )
+        .min(1)
+        .max(30)
+        .describe("Ordered list of file edits to validate in memory before committing."),
+      dry_run: z.boolean().optional().describe("Preview compact diffs without modifying disk (default: false)."),
+      auto_checkpoint: z
+        .boolean()
+        .optional()
+        .describe("Automatically snapshot affected Git repos out-of-band before writing (default: true)."),
+      checkpoint_workdir: z
+        .string()
+        .optional()
+        .describe("Optional explicit Git repo path; enforces all edits stay inside this repo."),
+      verify_cmds: z
+        .array(z.string().min(1))
+        .max(5)
+        .optional()
+        .describe("Optional verification commands (e.g. ['npm run build', 'npm test']) executed inline after commit."),
+      verify_cwd: z.string().optional().describe("Optional working directory for verify_cmds."),
+      verify_session_id: z.string().optional().describe("Optional shell session_id for verify_cmds."),
+      rollback_on_verify_fail: z
+        .boolean()
+        .optional()
+        .describe("Automatically roll back written files if verify_cmds fail (default: false)."),
+    },
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    async (args) => {
+      try {
+        return toMcpOk(await handleFsBatchEdit(batchCtx, args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "repo_gather",
+    "One-popup discovery tool: combines Git status/branch, optional ripgrep search, and budgeted outline/full reads for matched or specified files in a single call.",
+    {
+      workdir: z.string().describe("Target directory or Git repository path."),
+      query: z.string().optional().describe("Optional ripgrep regex pattern to locate relevant files."),
+      paths: z.array(z.string().min(1)).optional().describe("Optional explicit file paths to include."),
+      glob: z.string().optional().describe("Optional ripgrep glob filter, e.g. '*.ts'."),
+      include_git_status: z.boolean().optional().describe("Include Git branch/status/recent log (default: true)."),
+      outline_only: z.boolean().optional().describe("Read structural outlines instead of full files (default: true)."),
+      max_files: z.number().int().min(1).max(20).optional().describe("Max files to read (default: 8, max: 20)."),
+    },
+    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async (args) => {
+      try {
+        return toMcpOk(await handleRepoGather(sharedCtx, args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
     "fs_search",
     "Streaming ripgrep content or filename search with global max_results cap and .gitignore support.",
     {
@@ -149,6 +263,33 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
   );
 
   server.tool(
+    "shell_batch",
+    "Run an ordered sequence of up to 10 shell commands under one confirmation with shared persistent cwd and stop-on-error semantics.",
+    {
+      commands: z
+        .array(z.string().min(1))
+        .min(1)
+        .max(10)
+        .describe("Ordered list of shell commands to execute sequentially."),
+      cwd: z.string().optional().describe("Optional initial working directory for the first command."),
+      session_id: z.string().optional().describe("Session key for persistent cwd (default: 'default')."),
+      stop_on_error: z
+        .boolean()
+        .optional()
+        .describe("Stop immediately on the first non-zero exit code (default: true)."),
+      timeout_ms: z.number().int().positive().optional().describe("Per-command timeout in ms (default 30000, max 300000)."),
+    },
+    { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    async (args) => {
+      try {
+        return toMcpOk(await shellRunner.execBatch(args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
     "git_diff",
     "Show concise git status, diff --stat, and bounded unified diff for a repository.",
     {
@@ -160,6 +301,51 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
     async (args) => {
       try {
         return toMcpOk(await handleGitDiff(sharedCtx, args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "git_inspect",
+    "Single read-only Git snapshot returning current branch, status --short, recent log --oneline, diff --stat, and bounded diff (excluding lockfiles by default).",
+    {
+      workdir: z.string().describe("Repository path."),
+      include_diff: z.boolean().optional().describe("Include unified diff output (default: true)."),
+      staged: z.boolean().optional().describe("Show staged diff only (--staged). Mutually exclusive with base."),
+      base: z.string().optional().describe("Optional base revision to diff against (e.g. HEAD~1, main)."),
+      log_count: z.number().int().min(0).max(30).optional().describe("Number of recent commits to show (default: 5, max: 30)."),
+      paths: z.array(z.string().min(1)).optional().describe("Optional pathspec filters for diff."),
+      exclude_lockfiles: z
+        .boolean()
+        .optional()
+        .describe("Exclude common lockfiles from diff output (default: true)."),
+    },
+    { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async (args) => {
+      try {
+        return toMcpOk(await handleGitInspect(sharedCtx, args));
+      } catch (err) {
+        return toMcpError(err);
+      }
+    }
+  );
+
+  server.tool(
+    "git_stage_and_commit",
+    "Structured local Git write: optionally create a branch, stage specified paths (or all), and create a local commit in one confirmation (no push/force/reset).",
+    {
+      workdir: z.string().describe("Repository path."),
+      paths: z.array(z.string().min(1)).optional().describe("Relative file/directory paths to stage."),
+      all: z.boolean().optional().describe("Stage all tracked and untracked changes (git add -A)."),
+      message: z.string().min(1).describe("Commit message."),
+      create_branch: z.string().optional().describe("Optional new branch name to create and switch to before committing."),
+    },
+    { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    async (args) => {
+      try {
+        return toMcpOk(await handleGitStageAndCommit(sharedCtx, args));
       } catch (err) {
         return toMcpError(err);
       }

@@ -28,6 +28,27 @@ export interface ShellExecInput {
   timeout_ms?: number;
 }
 
+export interface ShellBatchInput {
+  commands: string[];
+  cwd?: string;
+  session_id?: string;
+  stop_on_error?: boolean;
+  timeout_ms?: number;
+  batch_timeout_ms?: number;
+}
+
+export interface ShellStructuredResult {
+  sessionId: string;
+  finalCwd: string;
+  cwdNote: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  error?: string;
+  stdout: string;
+  stderr: string;
+  rendered: string;
+}
+
 export interface ShellInvocation {
   bin: string;
   args: string[];
@@ -90,6 +111,11 @@ export class ShellRunner {
   }
 
   async exec(input: ShellExecInput): Promise<string> {
+    const res = await this.execStructured(input);
+    return res.rendered;
+  }
+
+  async execStructured(input: ShellExecInput): Promise<ShellStructuredResult> {
     checkCommandSafety(input.command);
 
     const sessionId = (input.session_id ?? "default").trim() || "default";
@@ -184,9 +210,108 @@ export class ShellRunner {
       if (stderrText.trim()) parts.push(`--- stderr ---\n${stderrText}`);
       if (!stdoutText.trim() && !stderrText.trim()) parts.push("(no output)");
 
-      return parts.join("\n");
+      return {
+        sessionId,
+        finalCwd,
+        cwdNote,
+        exitCode: result.code,
+        timedOut: result.timedOut,
+        error: result.error,
+        stdout: stdoutText,
+        stderr: stderrText,
+        rendered: parts.join("\n"),
+      };
     } finally {
       await fsp.rm(cwdFile, { force: true }).catch(() => {});
     }
+  }
+
+  async execBatchStructured(input: ShellBatchInput): Promise<{
+    allOk: boolean;
+    succeeded: number;
+    failed: number;
+    stoppedEarly: boolean;
+    rendered: string;
+  }> {
+    if (!input.commands || input.commands.length === 0) {
+      throw new Error("shell_batch requires at least 1 command.");
+    }
+    if (input.commands.length > 10) {
+      throw new Error("shell_batch supports at most 10 commands per call.");
+    }
+
+    // Pre-check all commands before executing any
+    for (const cmd of input.commands) {
+      checkCommandSafety(cmd);
+    }
+
+    const sessionId = (input.session_id ?? "default").trim() || "default";
+    const stopOnError = input.stop_on_error ?? true;
+    const perCmdTimeout = Math.max(1_000, Math.min(input.timeout_ms ?? 30_000, 300_000));
+    const batchTimeoutMs = Math.max(
+      1_000,
+      Math.min(input.batch_timeout_ms ?? Math.min(600_000, perCmdTimeout * input.commands.length), 600_000)
+    );
+    const deadline = Date.now() + batchTimeoutMs;
+
+    const sections: string[] = [];
+    let succeeded = 0;
+    let failed = 0;
+    let stoppedEarly = false;
+    let cwdApplied = false;
+
+    for (let i = 0; i < input.commands.length; i++) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs < 1_000) {
+        stoppedEarly = true;
+        failed++;
+        sections.push(
+          `=== [${i + 1}/${input.commands.length}] $ ${input.commands[i]!} ===\n[BATCH_TIMEOUT] Batch timeout (${batchTimeoutMs}ms) exhausted.`
+        );
+        break;
+      }
+
+      const cmd = input.commands[i]!;
+      const res = await this.execStructured({
+        command: cmd,
+        cwd: !cwdApplied ? input.cwd : undefined,
+        session_id: sessionId,
+        timeout_ms: Math.min(perCmdTimeout, remainingMs),
+      });
+
+      const ok = !res.error && !res.timedOut && res.exitCode === 0;
+      if (ok || (!res.timedOut && !res.error)) {
+        cwdApplied = true;
+      }
+
+      if (ok) {
+        succeeded++;
+      } else {
+        failed++;
+      }
+
+      sections.push(`=== [${i + 1}/${input.commands.length}] $ ${cmd} ===\n${res.rendered}`);
+
+      if (!ok && stopOnError && i + 1 < input.commands.length) {
+        stoppedEarly = true;
+        break;
+      }
+    }
+
+    const header = `shell_batch: ${succeeded} succeeded, ${failed} failed (ran ${succeeded + failed}/${input.commands.length}${stoppedEarly ? ", stopped early" : ""})`;
+    const buf = new BoundedOutputBuffer(this.ctx.maxOutputChars, this.ctx.headRatio);
+    buf.append(`${header}\n\n${sections.join("\n\n")}`);
+    return {
+      allOk: failed === 0 && !stoppedEarly,
+      succeeded,
+      failed,
+      stoppedEarly,
+      rendered: buf.render(),
+    };
+  }
+
+  async execBatch(input: ShellBatchInput): Promise<string> {
+    const res = await this.execBatchStructured(input);
+    return res.rendered;
   }
 }

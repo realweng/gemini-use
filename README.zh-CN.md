@@ -88,15 +88,21 @@ sequenceDiagram
 - **SQLite 持久化与有界日志（`src/runtime/`）**：采用 Node 内置 `node:sqlite` 落盘任务状态，重启时自动对账僵尸进程（macOS/Linux 用 `ps`，Windows 用 `tasklist`）并按 TTL 清理过期记录与 `.jsonl` 日志；内存预览采用 `20% 头 + 80% 尾` 字符缓冲防止 OOM。
 - **下游 MCP 聚合网关（`src/mcp-proxy/`）**：在 `config.yaml` 的 `mcpServers` 中统一声明外部 stdio 或 Streamable HTTP MCP，自动以 `<serverId>__<toolName>` 命名空间暴露，支持 `allowTools`/`denyTools` 通配符过滤（`deny` 优先）与统一审计日志。
 
-## 内置 15 个工具一览
+## 内置 21 个工具一览
 
 | 分类 | 工具名 | 作用 |
 | :--- | :--- | :--- |
 | **文件与检索** | `fs_read` | 带行号与 `sha256` 读文件（拒二进制、`>2MB` 流式读）或列目录 |
+| | `fs_read_many` | 单次批量读取最多 20 个文件/目录（支持 `full` 全文或 `outline` 符号大纲模式） |
+| | `repo_gather` | 一次弹窗完成发现：单次聚合 Git 状态、代码搜索与匹配文件大纲读取 |
 | | `fs_edit` | 原子精准替换 / 创建 / 覆写，支持 `expected_hash` 乐观锁与 `dry_run` |
+| | `fs_batch_edit` | 两阶段原子批量编辑（支持 `replace`/`patch`/`create`/`overwrite`），带仓外 Git 快照、内联 `verify_cmds` 与失败回滚 |
 | | `fs_search` | 流式 `ripgrep` 内容或文件名检索，全局上限截断 |
 | **持久化终端** | `shell_exec` | 跨平台按 `session_id` 保持 `cwd`，支持进程树超时清理 |
+| | `shell_batch` | 单次授权按序执行最多 10 条 Shell 命令（共享 `cwd`，默认遇错即停） |
 | **Git 安全网** | `git_diff` | 输出 `git status`、`diff --stat` 与有界 diff |
+| | `git_inspect` | 单次只读 Git 聚合视图（分支、status、最近 log、diff stat 与默认排除 lockfile 的 diff） |
+| | `git_stage_and_commit` | 单次本地结构化提交（可选建分支、暂存并提交，不含 `push`/`reset`） |
 | | `git_checkpoint` | 基于临时索引捕获 tracked + untracked 快照（不污染 stash） |
 | | `git_rollback` | 回滚到指定快照，严格保留 `.env` 等 `.gitignore` 文件 |
 | | `git_worktree_list` | 列出仓库所有 Git worktree（含并行 Agent 隔离目录） |

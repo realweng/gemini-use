@@ -1,5 +1,6 @@
 import { createGitCheckpoint, rollbackGitCheckpoint } from "../git/checkpoint.js";
 import { getGitDiff } from "../git/diff.js";
+import { gitStageAndCommit, inspectGitRepo } from "../git/ops.js";
 import {
   applyGitWorktree,
   cleanupGitWorktree,
@@ -81,6 +82,53 @@ export async function handleGitWorktreeCleanup(
   const result = await cleanupGitWorktree(workdir, input.target, {
     deleteBranch: input.delete_branch,
     force: input.force,
+  });
+  return JSON.stringify(result, null, 2);
+}
+
+export async function handleGitInspect(
+  ctx: GitToolsContext,
+  input: {
+    workdir: string;
+    include_diff?: boolean;
+    staged?: boolean;
+    base?: string;
+    log_count?: number;
+    paths?: string[];
+    exclude_lockfiles?: boolean;
+  }
+): Promise<string> {
+  const workdir = await ctx.pathGuard.resolve(input.workdir);
+  return inspectGitRepo({
+    workdir,
+    includeDiff: input.include_diff,
+    staged: input.staged,
+    base: input.base,
+    logCount: input.log_count,
+    paths: input.paths,
+    excludeLockfiles: input.exclude_lockfiles,
+    maxOutputChars: ctx.maxOutputChars,
+    headRatio: ctx.headRatio,
+  });
+}
+
+export async function handleGitStageAndCommit(
+  ctx: GitToolsContext,
+  input: {
+    workdir: string;
+    paths?: string[];
+    all?: boolean;
+    message: string;
+    create_branch?: string;
+  }
+): Promise<string> {
+  const workdir = await ctx.pathGuard.resolve(input.workdir);
+  const result = await gitStageAndCommit({
+    workdir,
+    paths: input.paths,
+    all: input.all,
+    message: input.message,
+    createBranch: input.create_branch,
   });
   return JSON.stringify(result, null, 2);
 }

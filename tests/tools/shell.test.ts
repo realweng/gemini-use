@@ -105,4 +105,40 @@ describe("ShellRunner & command-guard", () => {
 
     expect(out).toContain("persisted-sub");
   });
+
+  it("execBatch runs ordered commands sharing cwd and stops early on error", async () => {
+    const dir = makeTmpDir();
+    fs.mkdirSync(path.join(dir, "sub"));
+    const runner = new ShellRunner({
+      pathGuard: new PathGuard([dir], false),
+      maxOutputChars: 30_000,
+      headRatio: 0.2,
+    });
+
+    const out = await runner.execBatch({
+      session_id: "batch-s1",
+      commands: ["cd sub", "pwd", "exit 7", "echo should-not-run"],
+      stop_on_error: true,
+    });
+    expect(out).toContain("2 succeeded, 1 failed (ran 3/4, stopped early)");
+    expect(out).toContain("sub");
+    expect(out).not.toContain("should-not-run");
+
+    // Keeps input.cwd for subsequent commands if command #1 fails with stop_on_error: false
+    const out2 = await runner.execBatch({
+      session_id: "batch-s2",
+      cwd: path.join(dir, "sub"),
+      commands: ["exit 2", "pwd"],
+      stop_on_error: false,
+    });
+    expect(out2).toContain("1 succeeded, 1 failed (ran 2/2)");
+    expect(out2).toContain("sub");
+
+    // Pre-checks all commands before running any
+    await expect(
+      runner.execBatch({
+        commands: ["echo ok", "rm -rf /"],
+      })
+    ).rejects.toMatchObject({ code: "COMMAND_BLOCKED" });
+  });
 });

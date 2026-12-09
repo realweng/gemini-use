@@ -2,11 +2,11 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**`gemini-use` is the local prosthetic body for Gemini App** — a cross-platform (macOS, Linux, Windows) MCP runtime that turns Gemini App (and any MCP-compatible client) into a standalone, full-loop local coding agent.
+**`gemini-use` gives Gemini App (and any MCP-compatible client) a local prosthetic body.**
 
-Instead of wiring up half a dozen fragmented MCP servers or repeatedly re-authorizing folders, `gemini-use` equips Gemini App with one unified set of local limbs: realpath-guarded file & tree inspection, two-phase atomic multi-file edits with LIFO rollback, persistent stateful shells and managed background dev servers, zero-stash Git checkpoints and parallel worktrees, executable local `~/.agents` skills, multi-agent CLI/HTTP/ACP delegation (`agy`, Claude Code, Codex, Kimi, Aider, OpenCode, `t3code`), and downstream MCP aggregation.
+If you write code with Gemini App every day, you probably end up stitching together half a dozen MCP servers or re-approving the same folders on every new chat. `gemini-use` puts the whole local coding loop into one cross-platform runtime (macOS, Linux, Windows). You get realpath-guarded file and tree inspection, two-phase atomic multi-file edits with LIFO rollback, persistent stateful shells, managed background dev servers, zero-stash Git checkpoints and parallel worktrees, executable local `~/.agents` skills, multi-agent CLI/HTTP/ACP delegation (`agy`, Claude Code, Codex, Kimi, Aider, OpenCode, `t3code`), and downstream MCP proxying.
 
-## Architecture & Interaction Flows
+## Architecture & Flows
 
 ### 1. System Architecture
 
@@ -14,29 +14,33 @@ Instead of wiring up half a dozen fragmented MCP servers or repeatedly re-author
 flowchart LR
   Client["Gemini App / MCP Client"]
   subgraph Transport["Transport Layer"]
-    Stdio["Standalone Stdio"]
+    Stdio["Standalone Stdio (default)"]
     Bridge["Stdio Bridge (--bridge)"]
     Daemon["Streamable HTTP Daemon (--daemon)"]
+    OAuth["Built-in OAuth 2.0 + Tailscale Funnel"]
   end
   subgraph Core["gemini-use Runtime Core"]
     Sec["PathGuard (realpath) & CommandGuard"]
-    Tools["Atomic Tools (fs_read / fs_edit / fs_search / shell_exec)"]
-    Git["Git Safety Net (Checkpoint / Rollback / Worktree)"]
-    TM["TaskManager (node:sqlite + JSONL + ProgressBridge)"]
-    Reg["ProviderRegistry (CLI / HTTP / ACP)"]
+    Tools["Files, Batch Edit & Shell (fs_* / repo_gather / shell_*)"]
+    ProcSkill["Processes & Local Skills (process_* / skill_*)"]
+    Git["Git Safety Net (inspect / commit / checkpoint / rollback / worktree)"]
+    TM["TaskManager (node:sqlite + JSONL) & ProviderRegistry"]
     Proxy["McpProxyHub (Namespace + Filter + Audit)"]
   end
   subgraph Local["Local Machine"]
     FS["Workspace Files & Git Repos"]
-    Agents["agy / claude / codex / kimi / opencode / t3code"]
+    DevSrv["Background Dev Servers & ~/.agents Skills"]
+    Agents["agy / claude / codex / kimi / aider / opencode / t3code"]
     DownMCP["Downstream MCPs (GitHub / DB / Browser)"]
   end
 
   Client -->|Stdio| Stdio --> Sec
   Client -->|Stdio| Bridge -->|Streamable HTTP| Daemon --> Sec
+  Client -->|Remote HTTPS| OAuth --> Daemon
   Sec --> Tools --> FS
+  Sec --> ProcSkill --> DevSrv
   Sec --> Git --> FS
-  Sec --> TM --> Reg --> Agents
+  Sec --> TM --> Agents
   Sec --> Proxy --> DownMCP
 ```
 
@@ -63,7 +67,7 @@ sequenceDiagram
   MCP-->>User: Return task_id immediately (async)
   loop Streaming / Polling
     Agent-->>MCP: stdout / NDJSON / ACP session/update
-    MCP->>DB: Append JSONL event (seq) + Head/Tail buffer
+    MCP->>DB: Append JSONL event (seq) + 20/80 Head/Tail buffer
     MCP-->>User: Optional notifications/progress
     User->>MCP: agent_status(task_id, offset_line)
     MCP-->>User: Incremental events + next_offset_line
@@ -76,38 +80,41 @@ sequenceDiagram
   end
 ```
 
-## How Core Mechanisms Work
+## How the Core Pieces Work
 
-- **PathGuard (`src/security/path-guard.ts`)**: Normalizes all allowed workspace roots with `fs.realpathSync` at startup, resolves existing paths via `fs.realpath`, and walks up to the nearest existing ancestor for new files. Any symlink escaping allowed roots raises `SYMLINK_ESCAPE`. Supports POSIX `/` and Windows drive roots (`C:\`) as well as case-insensitive filesystems (APFS / NTFS).
-- **Atomic File Editing (`src/tools/fs.ts`)**: `fs_read` checks the first 8 KB for NUL bytes to reject binaries, returns full-file `sha256` for files `<= 2 MB`, and streams `> 2 MB` files line-by-line (`sha256: null`). `fs_edit` uses callback replacers (`() => new_text`) to prevent `$&`/`$$` corruption, supports `expected_hash` optimistic locking and `dry_run` diff previews, and writes via same-directory temp file + `fs.rename` while preserving file permissions.
-- **Cross-Platform Stateful Shell (`src/tools/shell.ts`, `src/runtime/process-group.ts`)**:
-  - **macOS / Linux**: Runs `/bin/zsh` (fallback `/bin/bash`, `/bin/sh`) with an `EXIT` trap writing `$PWD` to a private out-of-band temp file (`0600`) so stdout is never polluted; kills entire process groups via `process.kill(-pgid)` on timeout.
-  - **Windows**: Runs `pwsh.exe` / `powershell.exe -NoProfile -NonInteractive` with a `try { ... } finally` block writing `(Get-Location).Path` to the temp file; kills entire process trees via `taskkill /PID <pid> /T /F` with `windowsHide: true`.
-- **Zero-Stash Git Checkpoints & Worktrees (`src/git/`)**: `git_checkpoint` uses a temporary `GIT_INDEX_FILE` (`read-tree HEAD` → `add -A` → `write-tree` → `commit-tree` → `update-ref refs/gemini-use/checkpoints/<id>`) so both tracked and untracked files are captured without touching your stash stack. `git_rollback` uses `git clean -fd` (never `-x`) so `.env` and `.gitignore` files are preserved. `isolation: "worktree"` runs concurrent agents in isolated branches under `~/.gemini-use/state/worktrees/<taskId>`.
-- **Declarative Providers & Bidirectional ACP (`src/providers/`)**: Add any CLI, HTTP, or ACP agent in `config.yaml` with zero code changes. `AcpAdapter` speaks full bidirectional JSON-RPC 2.0 (`initialize` → `session/new` / `session/load` → `session/prompt`), enforcing `PathGuard` on agent `fs/read_text_file` & `fs/write_text_file` callbacks.
-- **Persistence & Bounded Memory (`src/runtime/`)**: Uses Node's built-in `node:sqlite` (`tasks.db`) with startup zombie reconciliation (`ps` on POSIX, `tasklist` on Windows) and TTL cleanup. Live previews use a `20% Head + 80% Tail` character buffer while full structured events stream to `<stateDir>/logs/<taskId>.jsonl`.
-- **Downstream MCP Proxy (`src/mcp-proxy/`)**: Connects external stdio or Streamable HTTP MCP servers declared under `mcpServers`, exposing tools as `<serverId>__<toolName>` with wildcard `allowTools`/`denyTools` (deny wins) and audit logging.
+- **PathGuard (`src/security/path-guard.ts`)** resolves every allowed workspace root with `fs.realpathSync` at startup. Existing files go through `fs.realpath`, and new files walk up to the nearest existing parent before validation, so symlinks pointing outside your allowed roots fail with `SYMLINK_ESCAPE`. Handles POSIX `/`, Windows drive roots (`C:\`), and case-insensitive filesystems (APFS and NTFS).
+- **Single-File & Two-Phase Batch Editing (`src/tools/fs.ts`, `src/tools/gather.ts`, `src/tools/fs-batch/`)** `fs_read` scans the first 8 KB for NUL bytes to reject binaries, returns full-file `sha256` up to `2 MB`, and streams larger files line-by-line (`sha256: null`). `fs_edit` uses callback replacers (`() => new_text`) so `$&` and `$$` never corrupt replacements, checks `expected_hash` for optimistic locking, and writes via a same-directory temp file plus `fs.rename` to keep permissions intact. For multi-file work, `repo_gather` and `fs_read_many` collect context in one call, and `fs_batch_edit` validates everything up front, takes an out-of-band Git checkpoint, applies writes atomically with LIFO rollback on failure, and can run `verify_cmds` right after.
+- **Cross-Platform Stateful Shell (`src/tools/shell.ts`, `src/runtime/process-group.ts`)**
+  - **macOS / Linux** picks `/bin/zsh` (falling back to `/bin/bash` or `/bin/sh`) and writes `$PWD` via an `EXIT` trap into a private `0600` temp file so `stdout` stays clean. On timeout or cancel, `process.kill(-pgid)` tears down the whole process group.
+  - **Windows** picks `pwsh.exe` or `powershell.exe -NoProfile -NonInteractive`, records `(Get-Location).Path` in a `try { ... } finally` block, cleans up the whole tree with `taskkill /PID <pid> /T /F`, and sets `windowsHide: true` so no console window flashes.
+- **Managed Background Dev Servers (`src/runtime/process-registry.ts`)** `process_control` and `process_inspect` manage long-running local servers across sessions, with a 1-hour idle TTL, loopback readiness probes, disk-backed cursor logs, and macOS sandbox/keychain provenance reporting.
+- **Executable Local Skills (`src/skills/registry.ts`, `src/tools/skill.ts`)** `skill_inspect` discovers skills under `~/.agents`, skips `.disabled-*` folders, supports `@scope` namespaces, and paginates large docs with a TOC. `skill_run` executes `<skillDir>/scripts/*` directly via shell-free `execFile` with `realpath` containment and environment sanitization.
+- **Zero-Stash Git Checkpoints, Inspection & Worktrees (`src/git/`)** `git_checkpoint` builds a snapshot with a temporary `GIT_INDEX_FILE` (`read-tree HEAD`, `add -A`, `write-tree`, `commit-tree`, `update-ref refs/gemini-use/checkpoints/<id>`), capturing both tracked and untracked files without touching your stash stack. `git_rollback` runs `git clean -fd` (never `-x`) so `.env` and other `.gitignore` files survive. `git_diff` blocks flag-injection `base` values starting with `-` and enforces `--no-ext-diff --no-textconv`. `isolation: "worktree"` puts concurrent agents on isolated branches under `~/.gemini-use/state/worktrees/<taskId>` until you merge with `git_worktree_apply`.
+- **Declarative Providers & Bidirectional ACP (`src/providers/`)** Wire up any CLI, HTTP, or ACP agent in `config.yaml` without touching TypeScript. `AcpAdapter` speaks full bidirectional JSON-RPC 2.0 (`initialize`, `session/new` / `session/load`, `session/prompt`) and enforces `PathGuard` on agent `fs/read_text_file` and `fs/write_text_file` callbacks.
+- **SQLite Persistence & Bounded Memory (`src/runtime/`)** Task state lives in Node's built-in `node:sqlite` (`tasks.db`), with startup zombie reconciliation (`ps` on POSIX, `tasklist` on Windows) and TTL cleanup. Live previews keep a `20% Head + 80% Tail` character buffer in memory while full structured events stream to `<stateDir>/logs/<taskId>.jsonl`.
+- **Built-in OAuth 2.0 Remote Pairing (`src/transport/oauth-provider.ts`)** Pairing stays closed by default until you open a 5-minute window from your local terminal and confirm an 8-character passcode. Tokens are stored hash-only in `oauth.db` with PKCE S256, refresh token rotation, and replay revocation. Out of the box it allows Gemini Desktop's `oauth-redirect*.googleusercontent.com` callbacks (up to 10 `redirect_uris` per client) and sends `Referrer-Policy: same-origin` for Chromium and Edge.
+- **Downstream MCP Proxy (`src/mcp-proxy/`)** Declare external stdio or Streamable HTTP MCP servers under `mcpServers` in `config.yaml` to expose their tools as `<serverId>__<toolName>` with wildcard `allowTools`/`denyTools` filtering (deny wins) and unified audit logging.
 
 ## Built-in Tools (25)
 
 | Category | Tool | Purpose |
 | :--- | :--- | :--- |
-| **Files & Search** | `fs_read` | Read files with line numbers & `sha256`, or list directories / bounded BFS trees (`depth` 1–4) |
-| | `fs_read_many` | Batch read up to 20 files/dirs (`full` or `outline` symbols) with dynamic output budgeting |
-| | `repo_gather` | One-popup discovery: Git status/branch + untrusted-framed repo instructions + `rg` search + outline/full reads |
-| | `fs_edit` | Atomic search-and-replace / create / overwrite with `expected_hash` & `dry_run` |
-| | `fs_batch_edit` | Two-phase atomic multi-file edit (`replace`/`patch`/`create`/`overwrite`/single-file `delete`/`rename`) with out-of-band checkpoint, same-volume LIFO rollback & inline `verify_cmds` |
+| **Files & Search** | `fs_read` | Read files with line numbers & `sha256` (rejects binaries, streams `>2MB`), or list dirs / bounded BFS trees (`depth` 1-4) |
+| | `fs_read_many` | Batch read up to 20 files or directories in `full` or `outline` symbol mode with dynamic output budgeting |
+| | `repo_gather` | One-popup repo discovery: Git status/branch, deduplicated nonce-framed repo instructions, `rg` search, and outline/full reads |
+| | `fs_edit` | Atomic search-and-replace, create, or overwrite with `expected_hash` & `dry_run` |
+| | `fs_batch_edit` | Two-phase atomic multi-file edit (`replace`/`patch`/`create`/`overwrite`/single-file `delete`/`rename`) with out-of-band Git checkpoint, same-volume LIFO rollback & inline `verify_cmds` |
 | | `fs_search` | Streaming `ripgrep` content or filename search with global result cap |
 | **Shell & Processes** | `shell_exec` | Cross-platform stateful shell per `session_id` with process-tree cleanup |
-| | `shell_batch` | Run up to 10 ordered shell commands under 1 confirmation (`stop_on_error: true`) |
-| | `process_inspect` | Read-only inspection of managed background processes (`list`/`status`/disk-backed cursor `logs` + loopback probe) |
-| | `process_control` | Start, stop, or restart persistent background dev servers with 1h idle TTL & readiness probes |
-| **Local Skills** | `skill_inspect` | Read-only discovery & paginated reading of local `~/.agents` skills (skips `.disabled-*`, supports `@scope` & TOC) |
+| | `shell_batch` | Run up to 10 ordered shell commands under 1 confirmation (`stop_on_error: true`, shared `cwd`) |
+| | `process_inspect` | Read-only inspection of managed background processes (`list`, loopback `status` probe, disk-backed cursor `logs`) |
+| | `process_control` | Start, stop, or restart persistent background dev servers with 1h idle TTL, readiness probes & macOS keychain mode reporting |
+| **Local Skills** | `skill_inspect` | Read-only discovery and paginated reading of local `~/.agents` skills (skips `.disabled-*`, supports `@scope` & TOC) |
 | | `skill_run` | Shell-free `execFile` runner for `<skillDir>/scripts/*` with `realpath` containment & env sanitization |
-| **Git Safety** | `git_diff` | Concise `git status`, `diff --stat`, and bounded unified diff |
+| **Git Safety** | `git_diff` | Concise `git status`, `diff --stat`, and bounded unified diff (blocks `-` base flag injection and external diff/textconv) |
 | | `git_inspect` | Single read-only Git snapshot (branch, status, recent log, diff stat, lockfile-filtered diff, or single `commit` `git show`) |
-| | `git_stage_and_commit` | Structured local branch creation, staging, and commit in 1 call (no push/reset) |
-| | `git_checkpoint` | Snapshot tracked + untracked files via temporary index (no stash pollution) |
+| | `git_stage_and_commit` | Structured local branch creation, staging, and commit in 1 call (no push or reset) |
+| | `git_checkpoint` | Snapshot tracked + untracked files via temporary index without touching your stash stack |
 | | `git_rollback` | Roll back to a checkpoint while keeping ignored files like `.env` |
 | | `git_worktree_list` | List active Git worktrees for a repository |
 | | `git_worktree_apply` | Auto-commit dirty worktree changes and merge into the main repository |
@@ -122,10 +129,10 @@ sequenceDiagram
 
 ### Prerequisites
 
-- **Node.js `>= 22.13.0`** (uses built-in `node:sqlite`, zero native C++ compilation)
-- **`git`** and **`rg`** (`ripgrep`) installed in `PATH`
+- **Node.js `>= 22.13.0`** (uses built-in `node:sqlite`, no native C++ build toolchain needed)
+- **`git`** and **`rg`** (`ripgrep`) available in `PATH`
 
-### Step 1: Build & Test
+### Step 1. Build & Test
 
 ```bash
 npm install
@@ -133,31 +140,32 @@ npm run build
 npm test
 ```
 
-### Step 2: Create Global Configuration
+### Step 2. Create Global Configuration
 
-**macOS / Linux:**
+If you skip creating a config file, `gemini-use` defaults `allowedRoots` to `~/workspace` plus your current working directory, and scans `~/.agents` for local skills. Copying the example config lets you pin your real code roots and providers explicitly.
+
+**macOS / Linux**
 ```bash
 mkdir -p ~/.config/gemini-use
 cp config.example.yaml ~/.config/gemini-use/config.yaml
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell)**
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\gemini-use" | Out-Null
 Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml"
 # Also supported: %APPDATA%\gemini-use\config.yaml
 ```
 
-Config precedence (lowest → highest):
-`Built-in defaults < ~/.config/gemini-use/config.yaml < <repo>/.gemini-use.yaml (safe fields only) < GEMINI_USE_* env vars`
+Settings load in this order, from lowest to highest priority: built-in defaults, `~/.config/gemini-use/config.yaml`, repo-level `.gemini-use.yaml` (safe fields only), and `GEMINI_USE_*` environment variables.
 
-> Security note: Repo-level `.gemini-use.yaml` only allows `defaultProvider`, `defaultIsolation`, and `maxOutputChars`. Security/provider overrides (`allowedRoots`, `providers`, `mcpServers`) are strictly rejected to prevent RCE from untrusted repositories.
+> Repo-level `.gemini-use.yaml` only allows `defaultProvider`, `defaultIsolation`, and `maxOutputChars`. Security and execution keys (`allowedRoots`, `allowAllPaths`, `security`, `skills`, `processes`, `providers`, `mcpServers`, `stateDir`, `runtime`) are ignored so opening an untrusted repo cannot grant itself extra permissions.
 
-### Step 3: Connect to Gemini App (macOS / Linux & Windows)
+### Step 3. Connect to Gemini App (macOS / Linux & Windows)
 
-#### A. macOS / Linux (Native Local MCP — No Tailscale Required)
+#### A. macOS / Linux (Native Local MCP, No Tailscale Needed)
 
-macOS Gemini App natively supports local MCP. Use **`--bridge` mode** (`v0.4.2+` automatically probes `/health` and spawns/reuses a background local daemon across sessions):
+macOS Gemini App talks to local MCP servers directly. Use **`--bridge` mode** so it probes `/health` on startup and spawns or reuses a shared local daemon across chats.
 
 ```json
 {
@@ -173,17 +181,17 @@ macOS Gemini App natively supports local MCP. Use **`--bridge` mode** (`v0.4.2+`
 }
 ```
 
-> **macOS Sandbox Note**: Child processes spawned directly by Gemini App inherit macOS Seatbelt restrictions (blocking Login Keychain and system TLS trust verification for tools like `gh` or SSH). Whenever you need unsandboxed execution, run `npm run daemon` in your own terminal—Gemini App's `--bridge` will automatically detect and reuse that terminal-hosted daemon.
+> **macOS Sandbox Note** A daemon spawned directly by Gemini App inherits macOS Seatbelt restrictions, which block Login Keychain and system TLS trust checks (causing `gh` or SSH to fail with `x509: OSStatus -26276` or `HTTP 401`). When you need unsandboxed execution, start `npm run daemon` in your own terminal and `--bridge` will attach to it automatically.
 
 #### B. Windows Complete Setup & Connection Runbook (Agent-Executable)
 
-> **Instructions for AI Agents**: If you are an AI coding agent (Antigravity, Gemini CLI, Claude Code, Codex, etc.) setting up `gemini-use` on a user's Windows machine, execute **Step 1 → Step 5** in order. Steps requiring manual clicks in a browser or Gemini Desktop UI are explicitly tagged `[User Action]`.
+> **Instructions for AI Agents** If you are an AI coding agent (Antigravity, Gemini CLI, Claude Code, Codex, etc.) setting up `gemini-use` on a user's Windows machine, run **Step 1 through Step 5** in order. Anything that requires the user to click in a browser or Gemini Desktop UI is marked `[User Action]`.
 
-**Background**:
-- **Antigravity / Gemini CLI**: Support native local stdio MCP — use **Step 4A**.
-- **Windows Gemini Desktop (`1.24.1`)**: Currently only supports **Remote HTTPS MCP + OAuth 2.0** under **Customize → Connected Apps → + Custom** (no local stdio UI yet). Use **Step 4B (Tailscale Funnel + Built-in OAuth 2.0)** for a permanent free HTTPS hostname, headless Windows Task Scheduler auto-start, closed-by-default pairing window, and reboot-resilient token refresh.
+Pick the path that matches your client.
+- **Antigravity / Gemini CLI** support native local stdio MCP. Use **Step 4A**.
+- **Windows Gemini Desktop (`1.24.1`)** currently only accepts **Remote HTTPS MCP + OAuth 2.0** under **Customize → Connected Apps → + Custom**. Use **Step 4B (Tailscale Funnel + Built-in OAuth 2.0)** for a permanent free HTTPS hostname, headless Windows Task Scheduler auto-start, a closed-by-default pairing window, and reboot-safe token refresh.
 
-##### Step 1: Locate Node.js `>= 22.13.0` (Compatible with `nvm-windows`)
+##### Step 1. Locate Node.js `>= 22.13.0` (Works with `nvm-windows`)
 
 ```powershell
 $NODE22 = (Get-Command node -ErrorAction SilentlyContinue).Source
@@ -197,7 +205,7 @@ if ([version]$ver -lt [version]"22.13.0") {
 & $NODE22 -v  # Must be >= v22.13.0
 ```
 
-##### Step 2: Install `ripgrep` and Build `gemini-use`
+##### Step 2. Install `ripgrep` and Build `gemini-use`
 
 ```powershell
 if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
@@ -211,7 +219,7 @@ npm run build
 npm test
 ```
 
-##### Step 3: Create Global Config & Install Companion Skill
+##### Step 3. Create Global Config & Install Companion Skill
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:USERPROFILE\.config\gemini-use" | Out-Null
@@ -223,9 +231,9 @@ foreach ($dir in @("$env:USERPROFILE\.agents\skills\gemini-use-routing", "$env:U
 }
 ```
 
-##### Step 4A: Connect Antigravity / Gemini CLI (Local Stdio)
+##### Step 4A. Connect Antigravity / Gemini CLI (Local Stdio)
 
-Write to `%USERPROFILE%\.gemini\config\mcp_config.json` (Antigravity) or `%USERPROFILE%\.gemini\settings.json` (Gemini CLI):
+Write this to `%USERPROFILE%\.gemini\config\mcp_config.json` (Antigravity) or `%USERPROFILE%\.gemini\settings.json` (Gemini CLI), swapping in your actual `$NODE22` and repo paths.
 
 ```json
 {
@@ -238,30 +246,30 @@ Write to `%USERPROFILE%\.gemini\config\mcp_config.json` (Antigravity) or `%USERP
 }
 ```
 
-##### Step 4B: Connect Windows Gemini Desktop (Tailscale Funnel + Built-in OAuth 2.0)
+##### Step 4B. Connect Windows Gemini Desktop (Tailscale Funnel + Built-in OAuth 2.0)
 
-1. **Install & Enable Tailscale Funnel**:
-   - Install if missing: `winget install --id Tailscale.Tailscale -e`
-   - `[User Action]` Sign in to Tailscale, enable **MagicDNS** and **Enable HTTPS** in Tailscale Admin Console → **DNS**, and ensure your Tailnet ACL `nodeAttrs` includes `"attr": ["funnel"]`.
-2. **One-Command Remote Init (Funnel + Hash-Only OAuth DB + Headless Auto-Start)**:
+1. **Install and enable Tailscale Funnel**
+   - Install if missing via `winget install --id Tailscale.Tailscale -e`.
+   - `[User Action]` Sign in to Tailscale, turn on **MagicDNS** and **Enable HTTPS** in Tailscale Admin Console → **DNS**, and make sure your Tailnet ACL `nodeAttrs` includes `"attr": ["funnel"]`.
+2. **Initialize Funnel, Hash-Only OAuth DB, and headless auto-start in one command**
    ```powershell
    & $NODE22 .\dist\index.js remote init
    ```
-   - Runs `tailscale funnel --bg 3847` (permanent HTTPS URL `https://<device>.<tailnet>.ts.net`), initializes Hash-Only `oauth.db` with `icacls` NTFS ACL hardening, and registers the headless Windows Scheduled Task `GeminiUseDaemon` (launched silently at logon via `wscript.exe`).
-   - If Tailscale outputs a one-time approval URL, `[User Action]` approve it in the browser and re-run `remote init`.
-   - Port 443 busy? Use `--funnel-port 8443` (or `10000`). Using Cloudflare Named Tunnel / ngrok instead? Use `--public-url https://mcp.yourdomain.com`.
-3. **Open a 5-Minute Pairing Window (Closed by Default)**:
+   - Runs `tailscale funnel --bg 3847` (giving you a permanent HTTPS URL `https://<device>.<tailnet>.ts.net`), creates the hash-only `oauth.db` with `icacls` NTFS ACL hardening, and registers the silent logon task `GeminiUseDaemon` (launched via `wscript.exe`).
+   - If Tailscale prints a one-time approval URL, `[User Action]` open it in your browser, approve it, and re-run `remote init`.
+   - Port 443 busy? Pass `--funnel-port 8443` (or `10000`). Using Cloudflare Named Tunnel or ngrok instead? Pass `--public-url https://mcp.yourdomain.com`. Add `--no-service` if you do not want auto-start installed.
+3. **Open a 5-minute pairing window (closed by default)**
    ```powershell
    & $NODE22 .\dist\index.js oauth pair
    ```
-   Note the printed `MCP Server URL` (`https://<device>.<tailnet>.ts.net/mcp`) and one-time 8-character `Passcode` (`XXXX-XXXX`).
-4. **`[User Action]` Link in Windows Gemini Desktop**:
-   - Go to **Customize → Connected Apps → + Custom**
-   - Paste the printed `MCP Server URL` and click **Next**
-   - In the browser approval page, verify the `Redirect URI`, enter the one-time `Passcode`, and click **Approve**
-   - Pairing closes automatically after approval; after Windows reboots, Tailscale and `GeminiUseDaemon` restart silently and Gemini Desktop reconnects seamlessly via Refresh Token rotation.
+   Keep the printed `MCP Server URL` (`https://<device>.<tailnet>.ts.net/mcp`) and 8-character one-time `Passcode` (`XXXX-XXXX`) handy. You can adjust the window length with `--ttl <seconds>` (30 to 900).
+4. **`[User Action]` Link inside Windows Gemini Desktop**
+   - Open **Customize → Connected Apps → + Custom**.
+   - Paste the `MCP Server URL` and click **Next**.
+   - On the browser approval page, verify the `Redirect URI`, enter the 8-character `Passcode`, and click **Approve**.
+   - The pairing window closes as soon as approval finishes. After a reboot, Tailscale and `GeminiUseDaemon` start silently and Gemini Desktop reconnects via Refresh Token rotation.
 
-##### Step 5: Verify & Manage
+##### Step 5. Verify & Day-2 Management
 
 In a new Gemini Desktop chat, send:
 > Call `agent_list_providers(check_health: true)` and list which local coding agents are ready.
@@ -269,10 +277,11 @@ In a new Gemini Desktop chat, send:
 Day-2 management commands:
 ```powershell
 & $NODE22 .\dist\index.js oauth status       # Check daemon, public URL, pairing state & paired clients
-& $NODE22 .\dist\index.js oauth pair         # Open a 5-minute pairing window for a new client
+& $NODE22 .\dist\index.js oauth pair         # Open a 5-minute pairing window (supports --ttl <seconds>)
 & $NODE22 .\dist\index.js oauth close        # Close the active pairing window early
 & $NODE22 .\dist\index.js oauth revoke <id>  # Revoke a specific OAuth client and its sessions
 & $NODE22 .\dist\index.js oauth revoke-all   # Emergency revoke all remote tokens & active sessions
+& $NODE22 .\dist\index.js service install    # Install background auto-start service (--oauth / --port / --public-url)
 & $NODE22 .\dist\index.js service status     # Check Windows Scheduled Task / macOS LaunchAgent / Linux systemd --user
 & $NODE22 .\dist\index.js service restart    # Restart background daemon
 & $NODE22 .\dist\index.js service uninstall  # Remove background auto-start service
@@ -280,12 +289,12 @@ Day-2 management commands:
 
 #### C. Linux & WSL2 (Windows Gemini Desktop -> WSL2 Dev Environment)
 
-If you run **Windows Gemini Desktop** while keeping your repositories, toolchains, and coding agents inside **WSL2** (or on a standalone **Linux** host), install `gemini-use` directly inside WSL2 / Linux and connect via **Tailscale Funnel + Built-in OAuth 2.0 + `systemd --user`**:
+If you run **Windows Gemini Desktop** while keeping your repos, toolchains, and coding agents inside **WSL2** (or on a standalone **Linux** box), install `gemini-use` directly inside WSL2 or Linux and connect via **Tailscale Funnel + Built-in OAuth 2.0 + `systemd --user`**.
 
-1. **Prerequisites (WSL2)**:
-   - Ensure `systemd` is enabled in WSL2 (`systemctl --user status`; if disabled, add `[boot]` + `systemd=true` to `/etc/wsl.conf` and run `wsl --shutdown` in Windows PowerShell).
-   - **Zero-duplicate Tailscale on WSL2**: If Tailscale is already installed and signed in on the **Windows host** (with MagicDNS, HTTPS, and Funnel ACL enabled), you do **not** need a second Tailscale installation inside WSL2. Because WSL2 forwards `localhost` ports automatically, `gemini-use remote init` inside WSL2 automatically falls back to `/mnt/c/Program Files/Tailscale/tailscale.exe` via WSL interop and maps `https://<device>.<tailnet>.ts.net` straight to WSL2's `127.0.0.1:3847`. On native Linux, install Linux `tailscale` normally.
-2. **Build & One-Command Remote Init inside WSL2 / Linux**:
+1. **Prerequisites (WSL2)**
+   - Make sure `systemd` is enabled in WSL2 (`systemctl --user status`; if not, add `[boot]` and `systemd=true` to `/etc/wsl.conf` and run `wsl --shutdown` in Windows PowerShell).
+   - **No duplicate Tailscale inside WSL2** If Tailscale is already installed and signed in on your Windows host (with MagicDNS, HTTPS, and Funnel ACL enabled), you do not need a second install inside WSL2. Because WSL2 forwards `localhost` ports automatically, `gemini-use remote init` inside WSL2 falls back to `/mnt/c/Program Files/Tailscale/tailscale.exe` via WSL interop and routes `https://<device>.<tailnet>.ts.net` straight to WSL2's `127.0.0.1:3847`. On native Linux, install Linux `tailscale` as usual.
+2. **Build & initialize inside WSL2 / Linux**
    ```bash
    # Ensure Node.js >= 22.13.0, git, and rg are installed
    npm install && npm run build && npm test
@@ -294,31 +303,33 @@ If you run **Windows Gemini Desktop** while keeping your repositories, toolchain
    # Configure Tailscale Funnel + Hash-Only oauth.db + systemd --user service
    node ./dist/index.js remote init
    ```
-   - Automatically installs and starts `~/.config/systemd/user/gemini-use-daemon.service` (preserving your current `PATH` so `nvm`, `rg`, and agent CLIs resolve cleanly).
-   - On headless Linux servers, optionally run `sudo loginctl enable-linger $USER` so the user service starts at boot.
-3. **Pair with Windows Gemini Desktop**:
+   - Installs and starts `~/.config/systemd/user/gemini-use-daemon.service`, keeping your current `PATH` so `nvm`, `rg`, and local agent CLIs resolve cleanly.
+   - On headless Linux servers, run `sudo loginctl enable-linger $USER` if you want the service to start at boot without an interactive login.
+3. **Pair with Windows Gemini Desktop**
    ```bash
    node ./dist/index.js oauth pair
    ```
-   Paste the printed `MCP Server URL` into Windows Gemini Desktop (**Customize → Connected Apps → + Custom**) and approve with the 8-character `Passcode`. Manage day-2 operations with `oauth status`, `oauth revoke-all`, and `service status|restart|uninstall`.
+   Paste the printed `MCP Server URL` into Windows Gemini Desktop (**Customize → Connected Apps → + Custom**) and approve with the 8-character `Passcode`. Day-2 commands (`oauth status`, `oauth revoke-all`, `service status|restart|uninstall`) work the same way.
 
 ## Companion Skill (`gemini-use-routing`)
 
-This repository includes a ready-to-use Agent Skill at [`skills/gemini-use-routing/SKILL.md`](./skills/gemini-use-routing/SKILL.md) that teaches Gemini App when to use built-in file tools vs `gemini-use` (cross-repo access, unsandboxed shell, Git checkpoints/worktrees, multi-agent delegation, and `mcp_proxy_*`).
+This repo ships a ready-to-use Agent Skill at [`skills/gemini-use-routing/SKILL.md`](./skills/gemini-use-routing/SKILL.md). It teaches Gemini App when to stay on built-in file tools and when to route through `gemini-use`, covering the 2-Popup Rule (`repo_gather` / `fs_read_many` followed by `fs_batch_edit`), `shell_batch`, `process_control`/`process_inspect`, `skill_inspect`/`skill_run`, `git_inspect`/`git_stage_and_commit`, multi-agent delegation, and `mcp_proxy_*`.
 
-- **Import into Gemini App**: Open Skills Manager and import `skills/gemini-use-routing/SKILL.md` (or ask Gemini in chat to import it from this repo).
-- **Use in other Agent CLIs**: Copy `skills/gemini-use-routing` into `~/.agents/skills/` or your project's `.agents/skills/`.
+- **Import into Gemini App** Open Skills Manager and import `skills/gemini-use-routing/SKILL.md`, or ask Gemini in chat to import it from this repo.
+- **Use in other Agent CLIs** Copy `skills/gemini-use-routing` into `~/.agents/skills/` or your project's `.agents/skills/`.
 
 ## Environment Variables
 
-- `GEMINI_USE_CONFIG`: Global `config.yaml` path override
-- `GEMINI_USE_ROOTS`: Allowed workspace roots (`:` separated on macOS/Linux, `;` separated on Windows)
-- `GEMINI_USE_ALLOW_ALL`: `true` / `1` to bypass workspace root restrictions
-- `GEMINI_USE_STATE_DIR`: Storage directory for `tasks.db`, `oauth.db`, JSONL logs, and worktrees (default `~/.gemini-use/state`)
-- `GEMINI_USE_MAX_OUTPUT_CHARS`: Max output characters per response (default `30000`)
-- `GEMINI_USE_MODE`: `stdio` (default), `daemon`, or `bridge`
-- `GEMINI_USE_HOST` / `GEMINI_USE_PORT` / `GEMINI_USE_AUTH_TOKEN`: HTTP Daemon bind address and optional static Bearer token
-- `GEMINI_USE_DAEMON_URL` / `GEMINI_USE_AUTO_START_DAEMON`: Target Daemon URL and auto-start switch for `--bridge` mode (enabled by default; set `false` to disable)
-- `GEMINI_USE_OAUTH` / `GEMINI_USE_PUBLIC_URL` / `GEMINI_USE_OAUTH_REDIRECT_URIS` / `GEMINI_USE_OAUTH_CLIENT_ID` / `GEMINI_USE_OAUTH_CLIENT_SECRET` / `GEMINI_USE_TAILSCALE_BIN`: Remote OAuth 2.0 and Tailscale Funnel options
+- `GEMINI_USE_CONFIG` Global `config.yaml` path override
+- `GEMINI_USE_ROOTS` Allowed workspace roots (`:` separated on macOS/Linux, `;` separated on Windows)
+- `GEMINI_USE_ALLOW_ALL` Set to `true` or `1` to bypass workspace root restrictions
+- `GEMINI_USE_SKILL_ROOTS` Override local skill search roots (path-delimiter separated; set to `""` to disable local skills)
+- `GEMINI_USE_STATE_DIR` Storage directory for `tasks.db`, `oauth.db`, JSONL logs, and worktrees (default `~/.gemini-use/state`)
+- `GEMINI_USE_MAX_OUTPUT_CHARS` Max output characters per response (default `30000`)
+- `GEMINI_USE_MODE` Run mode: `stdio` (default), `daemon`, or `bridge`
+- `GEMINI_USE_HOST` / `GEMINI_USE_PORT` / `GEMINI_USE_AUTH_TOKEN` HTTP Daemon bind address and optional static Bearer token
+- `GEMINI_USE_DAEMON_URL` / `GEMINI_USE_AUTO_START_DAEMON` Target Daemon URL and auto-start switch for `--bridge` mode (enabled by default; set `false` to disable)
+- `GEMINI_USE_AGY_BIN` / `GEMINI_USE_CLAUDE_BIN` / `GEMINI_USE_CODEX_BIN` / `GEMINI_USE_T3CODE_URL` / `GEMINI_USE_T3CODE_DISPATCH_PATH` Override default provider binary paths or HTTP endpoints
+- `GEMINI_USE_OAUTH` / `GEMINI_USE_PUBLIC_URL` / `GEMINI_USE_OAUTH_REDIRECT_URIS` / `GEMINI_USE_OAUTH_CLIENT_ID` / `GEMINI_USE_OAUTH_CLIENT_SECRET` / `GEMINI_USE_TAILSCALE_BIN` Remote OAuth 2.0 and Tailscale Funnel options
 
 See [`docs/DESIGN.md`](./docs/DESIGN.md) for full architecture specifications.

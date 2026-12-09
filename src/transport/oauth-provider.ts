@@ -30,7 +30,13 @@ const AUTH_REQUEST_TTL_MS = 5 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 60 * 1000;
 const MAX_PENDING_AUTH_REQUESTS = 32;
 const MAX_DCR_PER_WINDOW = 3;
+const MAX_REDIRECT_URIS_PER_CLIENT = 10;
 const MAX_OAUTH_BODY_BYTES = 16 * 1024;
+const GOOGLE_OAUTH_REDIRECT_HOSTS = new Set([
+  "oauth-redirect.googleusercontent.com",
+  "oauth-redirect-sandbox.googleusercontent.com",
+  "oauth-redirect-test.googleusercontent.com",
+]);
 
 function isAllowedRedirectUri(uri: string, customAllowed?: string[]): boolean {
   let parsed: URL;
@@ -39,7 +45,7 @@ function isAllowedRedirectUri(uri: string, customAllowed?: string[]): boolean {
   } catch {
     return false;
   }
-  if (parsed.hash) return false;
+  if (parsed.hash || parsed.username || parsed.password) return false;
 
   if (customAllowed && customAllowed.length > 0) {
     return customAllowed.some((rule) => {
@@ -61,7 +67,16 @@ function isAllowedRedirectUri(uri: string, customAllowed?: string[]): boolean {
   // Known Gemini / Google HTTPS callbacks (avoid broad *.googleusercontent.com)
   if (parsed.protocol === "https:") {
     const h = parsed.hostname.toLowerCase();
-    return h === "gemini.google.com" || h.endsWith(".google.com");
+    if (h === "gemini.google.com" || h.endsWith(".google.com")) {
+      return true;
+    }
+    if (
+      GOOGLE_OAUTH_REDIRECT_HOSTS.has(h) &&
+      (parsed.pathname.startsWith("/r/") || parsed.pathname.startsWith("/a/")) &&
+      parsed.pathname.length > 3
+    ) {
+      return true;
+    }
   }
 
   return false;
@@ -112,7 +127,7 @@ function sendOAuthHtml(res: ServerResponse, status: number, html: string, extraH
     "Content-Security-Policy":
       "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     ...extraHeaders,
   });
   res.end(html);
@@ -424,7 +439,7 @@ export class OAuthProvider {
       : [];
     if (
       redirectUris.length === 0 ||
-      redirectUris.length > 5 ||
+      redirectUris.length > MAX_REDIRECT_URIS_PER_CLIENT ||
       !redirectUris.every((u) => isAllowedRedirectUri(u, this.allowedRedirectUris))
     ) {
       console.error(

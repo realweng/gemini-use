@@ -480,4 +480,117 @@ describe("MCP OAuth 2.0 + Headless Admin IPC", () => {
     });
     expect(afterRevoke.status).toBe(401);
   });
+
+  it("accepts Gemini Desktop's 6 oauth-redirect*.googleusercontent.com/{r,a}/ URIs, sets Referrer-Policy: same-origin, and blocks broad *.googleusercontent.com (Issue #3)", async () => {
+    const { baseUrl, publicUrl, stateDir } = await setupOAuthDaemon();
+
+    const pairInfo = await callAdminIpc<{ passcode: string }>(stateDir, "POST", "/pair/open", {
+      ttlSec: 300,
+    });
+
+    const geminiDesktopRedirects = [
+      "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-123",
+      "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-123",
+      "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123",
+      "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-123",
+      "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-123",
+      "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-123",
+    ];
+
+    // 1. Broad *.googleusercontent.com and disallowed paths are still rejected
+    for (const badUri of [
+      "https://evil.googleusercontent.com/r/abc",
+      "https://oauth-redirect.googleusercontent.com/other/abc",
+      "https://oauth-redirect.googleusercontent.com/r/",
+    ]) {
+      const badRes = await fetch(`${baseUrl}/oauth/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: "Bad", redirect_uris: [badUri] }),
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // 2. >10 redirect_uris is still rejected
+    const tooMany = Array.from(
+      { length: 11 },
+      (_, i) => `https://oauth-redirect.googleusercontent.com/r/id-${i}`
+    );
+    const tooManyRes = await fetch(`${baseUrl}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ client_name: "TooMany", redirect_uris: tooMany }),
+    });
+    expect(tooManyRes.status).toBe(400);
+
+    // 3. Gemini Desktop's 6 redirect_uris succeed with 201
+    const regRes = await fetch(`${baseUrl}/oauth/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Gemini Desktop App",
+        redirect_uris: geminiDesktopRedirects,
+        token_endpoint_auth_method: "none",
+      }),
+    });
+    expect(regRes.status).toBe(201);
+    const reg = (await regRes.json()) as { client_id: string; redirect_uris: string[] };
+    expect(reg.redirect_uris).toHaveLength(6);
+
+    // 4. GET /oauth/authorize sets Referrer-Policy: same-origin (prevents Chrome Origin: null)
+    const pkce = makePkce();
+    const chosenRedirect = geminiDesktopRedirects[2]!;
+    const authUrl = new URL(`${baseUrl}/oauth/authorize`);
+    authUrl.searchParams.set("client_id", reg.client_id);
+    authUrl.searchParams.set("redirect_uri", chosenRedirect);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("code_challenge", pkce.challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+
+    const getPage = await fetch(authUrl.toString());
+    expect(getPage.status).toBe(200);
+    expect(getPage.headers.get("referrer-policy")).toBe("same-origin");
+
+    const html = await getPage.text();
+    const cookiePair = (getPage.headers.get("set-cookie") ?? "").split(";")[0]!;
+    const authReqId = html.match(/name="auth_request_id" value="([^"]+)"/)?.[1] ?? "";
+    const csrfToken = html.match(/name="csrf_token" value="([^"]+)"/)?.[1] ?? "";
+
+    // 5. Cross-origin / Origin: null POST is still rejected with 403
+    const nullOriginPost = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookiePair,
+        origin: "null",
+      },
+      body: new URLSearchParams({
+        auth_request_id: authReqId,
+        csrf_token: csrfToken,
+        passcode: pairInfo.passcode,
+        decision: "approve",
+      }).toString(),
+    });
+    expect(nullOriginPost.status).toBe(403);
+
+    // 6. Same-origin POST (as sent by Chrome/Edge with Referrer-Policy: same-origin) succeeds with 302
+    const okPost = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        cookie: cookiePair,
+        origin: new URL(publicUrl).origin,
+        "sec-fetch-site": "same-origin",
+      },
+      body: new URLSearchParams({
+        auth_request_id: authReqId,
+        csrf_token: csrfToken,
+        passcode: pairInfo.passcode,
+        decision: "approve",
+      }).toString(),
+    });
+    expect(okPost.status).toBe(302);
+    expect(okPost.headers.get("location")).toContain(chosenRedirect);
+  });
 });

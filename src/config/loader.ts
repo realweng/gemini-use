@@ -251,7 +251,7 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
 
   const merged = {
     serverName: typeof fileCfg.serverName === "string" ? fileCfg.serverName : "gemini-use",
-    serverVersion: typeof fileCfg.serverVersion === "string" ? fileCfg.serverVersion : "0.7.2",
+    serverVersion: typeof fileCfg.serverVersion === "string" ? fileCfg.serverVersion : "0.7.3",
     runtime: {
       ...fileRuntime,
       maxOutputChars,

@@ -274,6 +274,11 @@ Write this to `%USERPROFILE%\.gemini\config\mcp_config.json` (Antigravity) or `%
 In a new Gemini Desktop chat, send:
 > Call `agent_list_providers(check_health: true)` and list which local coding agents are ready.
 
+> **Tool approval & "Always Allow" in Gemini App**: The first time Gemini App invokes an MCP tool (such as `shell_exec` or `fs_edit`), it shows a client-side confirmation card:
+> - **Manage permissions in one place**: Click **View permissions** on the confirmation card, or go to **Customize → Connected Apps → `Gemini Use` → `...` → Manage permissions** to set frequently used tools (`fs_read`, `fs_edit`, `shell_exec`, `git_*`, etc.) to **Always allow**.
+> - **Remember per tool**: Alternatively, click **Always allow** the first time each tool prompts; once approved, it won't ask again.
+> - **Safety tip**: If you enable `allowAllPaths: true` together with **Always allow** on `shell_exec` / `fs_edit`, ask Gemini to run `git_checkpoint` before large refactors so you can always revert cleanly with `git_rollback`.
+
 Day-2 management commands:
 ```powershell
 & $NODE22 .\dist\index.js oauth status       # Check daemon, public URL, pairing state & paired clients

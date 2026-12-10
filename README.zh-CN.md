@@ -277,6 +277,11 @@ foreach ($dir in @("$env:USERPROFILE\.agents\skills\gemini-use-routing", "$env:U
 在 Gemini 桌面端新开一个对话，把下面这句发出去。
 > 调用 `agent_list_providers(check_health: true)`，看看当前本机有哪些编程 Agent 已经就绪。
 
+> **Gemini App 工具审批与「始终允许」设置**：Gemini App 首次调用某个 MCP 工具（如 `shell_exec`、`fs_edit`）时会弹出确认卡片，这是客户端自身的权限保护机制：
+> - **集中管理**：点击确认卡片上的 **「查看权限」**，或在左侧栏 **「自定义」→ 顶部「关联应用」→ 找到 `Gemini Use` → 点击右侧 `...` → 管理权限**，即可将常用工具（`fs_read`、`fs_edit`、`shell_exec`、`git_*` 等）设为 **「始终允许」**。
+> - **按次记住**：也可以在首次弹窗时直接点 **「始终允许」**，常用工具确认过一次后就不会再重复询问。
+> - **安全建议**：如果同时开启了 `allowAllPaths: true` 并为 `shell_exec` / `fs_edit` 开启了「始终允许」，建议在做大范围改动前先让 Gemini 调用 `git_checkpoint` 打快照，出错时可随时通过 `git_rollback` 一键回滚。
+
 日常维护主要用下面这几条命令。
 ```powershell
 & $NODE22 .\dist\index.js oauth status       # 查看 Daemon 状态、公网 URL、配对窗口与已配对客户端

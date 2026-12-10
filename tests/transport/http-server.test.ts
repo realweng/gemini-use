@@ -53,9 +53,39 @@ describe("HTTP Daemon (non-OAuth mode)", () => {
     expect(health.ok).toBe(true);
     expect(health.name).toBe("gemini-use");
     expect(health.version).toBe(config.serverVersion);
+    expect(health.authMode).toBe("none");
     expect(typeof health.activeProcesses).toBe("number");
     expect(typeof health.daemon_mode).toBe("string");
     expect(typeof health.keychain_access).toBe("boolean");
+
+    // Runtime TOCTOU guard: non-OAuth daemon rejects Funnel/proxied requests with 403 (even /health)
+    const proxiedHealth = await fetch(`${baseUrl}/health`, {
+      headers: { "Tailscale-Funnel-Request": "?1" },
+    });
+    expect(proxiedHealth.status).toBe(403);
+
+    // Runtime TOCTOU guard: non-OAuth daemon rejects Funnel/proxied /mcp with 403
+    const funnelMcp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer secret-static-token",
+        "Content-Type": "application/json",
+        "Tailscale-Funnel-Request": "?1",
+      },
+      body: "{}",
+    });
+    expect(funnelMcp.status).toBe(403);
+
+    const xffMcp = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer secret-static-token",
+        "Content-Type": "application/json",
+        "X-Forwarded-For": "203.0.113.5",
+      },
+      body: "{}",
+    });
+    expect(xffMcp.status).toBe(403);
 
     // Missing or wrong Bearer token -> 401
     const noAuth = await fetch(`${baseUrl}/mcp`, { method: "POST", body: "{}" });

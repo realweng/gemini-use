@@ -161,11 +161,26 @@ Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml"
 
 > 仓库里的 `.gemini-use.yaml` 只允许覆盖 `defaultProvider`、`defaultIsolation` 和 `maxOutputChars`。像 `allowedRoots`、`allowAllPaths`、`security`、`skills`、`processes`、`providers`、`mcpServers`、`stateDir`、`runtime` 这些涉及权限和执行入口的字段会被直接忽略，避免打开陌生仓库时带入任意命令执行风险。
 
-### 3. 接入 Gemini App（macOS / Linux 与 Windows）
+### 3. 接入 Gemini App（全平台统一推荐方案：macOS / Windows / Linux）
 
-#### A. macOS / Linux（原生本地 MCP，不需要 Tailscale）
+#### A. 全平台统一推荐：Tailscale Funnel + 内置 OAuth 2.0 + 系统后台服务（端口 `3847`）
 
-macOS 版 Gemini App 原生就能连本地 MCP。推荐直接用 **`--bridge` 模式**，它会自动探测本地 `/health`，没启动就拉起一个常驻 Daemon，多个会话自动复用。
+在 **macOS、Windows 和 Linux** 上，官方统一推荐使用 **Tailscale Funnel + 内置 Hash-Only OAuth 2.0 + 系统后台服务**（macOS `LaunchAgent` / Windows 任务计划 / Linux `systemd --user`）接入 Gemini Desktop App：
+- **macOS 与 Windows 均支持按工具「始终允许」**：Remote HTTPS MCP 完整支持 Gemini App 的逐工具权限管理（macOS 本地 `stdio`/`--bridge` 目前不支持按工具 Always Allow）。
+- **独立用户级后台服务**：macOS 下由 `LaunchAgent` 托管运行，登录钥匙串（Keychain）、系统 TLS、`gh` 与 SSH 全部开箱可用。
+- **端口隔离与 Fail-Closed 安全守卫**：远端 OAuth 独占默认端口 **`3847`**，本地 `--bridge` 独占默认端口 **`3848`**；非 OAuth Daemon 若检测到目标端口已暴露在 Tailscale Funnel 下会直接拒绝绑定。
+
+**macOS / Linux** 快速接入：
+```bash
+node ./dist/index.js remote init    # 启动并验证 127.0.0.1:3847 的 OAuth 服务，再开启 Funnel
+node ./dist/index.js remote doctor  # 一键巡检后台服务、环回 /health、Tailscale 与 Funnel 状态
+node ./dist/index.js oauth pair     # 开启 5 分钟配对窗口，打印 MCP URL 与 8 位一次性 Passcode
+```
+随后在 Gemini 桌面端 **「自定义」→「关联应用」→「+ 自定义」** 粘贴 `https://<设备名>.<tailnet>.ts.net/mcp` 并输入 Passcode 完成配对。后续停用运行 `node ./dist/index.js remote disable`（可加 `--revoke-all` 同时吊销全部 Token）。
+
+#### A2. 本地备选模式（`stdio` / `--bridge`，端口 `3848`）
+
+如果不使用 Tailscale（如 Antigravity、Gemini CLI 或离线环境），可继续使用默认 **`stdio`** 模式或 **`--bridge` 模式**（端口 **`3848`**，与 OAuth `3847` 分离）：
 
 ```json
 {
@@ -174,14 +189,14 @@ macOS 版 Gemini App 原生就能连本地 MCP。推荐直接用 **`--bridge` �
       "command": "/usr/local/bin/node",
       "args": ["/你的路径/gemini-use/dist/index.js", "--bridge"],
       "env": {
-        "GEMINI_USE_DAEMON_URL": "http://localhost:3847/mcp"
+        "GEMINI_USE_DAEMON_URL": "http://127.0.0.1:3848/mcp"
       }
     }
   }
 }
 ```
 
-> **macOS 沙箱提醒** 如果 Daemon 是由 Gemini App 自己拉起来的，它会继承 macOS Seatbelt 沙箱，拿不到登录钥匙串（Keychain）和系统 TLS 信任库，跑 `gh` 或 SSH 时可能遇到 `x509: OSStatus -26276` 或 `HTTP 401`。遇到这种情况，在你自己的终端里先跑一下 `npm run daemon`，Gemini App 的 `--bridge` 会自动复用这个终端里的进程。
+> **macOS 沙箱提醒** 由 Gemini App 直接拉起的本地 Daemon 会继承 macOS Seatbelt 限制（影响 `gh`/SSH 钥匙串访问）。可在终端手动跑 `node dist/index.js --daemon --local`，或直接使用上方推荐的 **LaunchAgent + OAuth** 方案。
 
 #### B. Windows 完整配置与接入指南（Agent 可直接按步执行）
 
@@ -277,22 +292,24 @@ foreach ($dir in @("$env:USERPROFILE\.agents\skills\gemini-use-routing", "$env:U
 在 Gemini 桌面端新开一个对话，把下面这句发出去。
 > 调用 `agent_list_providers(check_health: true)`，看看当前本机有哪些编程 Agent 已经就绪。
 
-> **Gemini App 工具审批与「始终允许」设置**：Gemini App 首次调用某个 MCP 工具（如 `shell_exec`、`fs_edit`）时会弹出确认卡片，这是客户端自身的权限保护机制：
-> - **集中管理**：点击确认卡片上的 **「查看权限」**，或在左侧栏 **「自定义」→ 顶部「关联应用」→ 找到 `Gemini Use` → 点击右侧 `...` → 管理权限**，即可将常用工具（`fs_read`、`fs_edit`、`shell_exec`、`git_*` 等）设为 **「始终允许」**。
-> - **按次记住**：也可以在首次弹窗时直接点 **「始终允许」**，常用工具确认过一次后就不会再重复询问。
+> **Gemini App 工具审批与「始终允许」设置（Windows 与 macOS 差异）**：Gemini App 首次调用某个 MCP 工具（如 `shell_exec`、`fs_edit`）时会弹出客户端确认卡片：
+> - **Windows 版 Gemini App**：除按次弹窗外，还支持集中管理——点击确认卡片上的 **「查看权限」**，或在左侧栏 **「自定义」→ 顶部「关联应用」→ 找到 `Gemini Use` → 点击右侧 `...` → 管理权限**，即可一次性将常用工具设为 **「始终允许」**。
+> - **macOS 版 Gemini App**：没有集中「管理权限」列表，而是在通过 Remote HTTPS + OAuth 2.0 接入后，每个工具首次触发时弹出 **「允许一次 / 始终允许 / 拒绝」** 卡片；点一次 **「始终允许」** 后，该工具在后续对话中就不会再重复询问。
 > - **安全建议**：如果同时开启了 `allowAllPaths: true` 并为 `shell_exec` / `fs_edit` 开启了「始终允许」，建议在做大范围改动前先让 Gemini 调用 `git_checkpoint` 打快照，出错时可随时通过 `git_rollback` 一键回滚。
 
 日常维护主要用下面这几条命令。
 ```powershell
+& $NODE22 .\dist\index.js remote doctor      # 一键巡检后台服务、环回 OAuth 健康、Tailscale 与 Funnel 状态
+& $NODE22 .\dist\index.js remote disable     # 安全关闭 Funnel、卸载后台服务并清理 remote.json（支持 --revoke-all）
 & $NODE22 .\dist\index.js oauth status       # 查看 Daemon 状态、公网 URL、配对窗口与已配对客户端
 & $NODE22 .\dist\index.js oauth pair         # 重新开启 5 分钟配对窗口（支持 --ttl <秒数>）
 & $NODE22 .\dist\index.js oauth close        # 提前关闭当前配对窗口
 & $NODE22 .\dist\index.js oauth revoke <id>  # 吊销指定 OAuth 客户端及其全部会话
 & $NODE22 .\dist\index.js oauth revoke-all   # 紧急一键吊销全部远端 Token 并踢掉活跃会话（支持离线执行）
-& $NODE22 .\dist\index.js service install    # 手动安装后台自启服务（支持 --oauth / --port / --public-url）
+& $NODE22 .\dist\index.js service install    # 手动安装后台自启服务（支持 --oauth / --local / --port / --public-url）
 & $NODE22 .\dist\index.js service status     # 查看 Windows 任务计划 / macOS LaunchAgent / Linux systemd --user 状态
 & $NODE22 .\dist\index.js service restart    # 重启后台自启 Daemon
-& $NODE22 .\dist\index.js service uninstall  # 卸载后台自启服务
+& $NODE22 .\dist\index.js service uninstall  # 卸载后台自启服务（Funnel 仍开启时默认拦截，可加 --force）
 ```
 
 #### C. Linux 与 WSL2（Windows Gemini 桌面端直连 WSL2 开发环境）

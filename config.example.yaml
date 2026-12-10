@@ -8,6 +8,12 @@ runtime:
   taskTtlHours: 72
   stateDir: "~/.gemini-use/state"
 
+# Transport & daemon defaults (remote Tailscale Funnel + OAuth 2.0 on 3847; local --bridge on 3848)
+transport:
+  mode: remote
+  remotePort: 3847
+  localPort: 3848
+
 security:
   allowedRoots:
     - "~/workspace"

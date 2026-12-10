@@ -79,6 +79,7 @@ export interface RemoteSavedConfig {
   port: number;
   funnelPort?: number;
   mode: "tailscale" | "custom";
+  tailscaleBin?: string;
   updatedAt: string;
 }
 

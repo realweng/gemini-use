@@ -7,6 +7,7 @@ import {
   FORBIDDEN_REPO_KEYS,
   GlobalConfigSchema,
   RepoConfigSchema,
+  SERVER_VERSION,
   type GlobalConfig,
   type ProviderManifest,
   type RepoConfig,
@@ -150,6 +151,7 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
   const fileCfg = readYamlFile(configPath) ?? {};
   const fileRuntime = (fileCfg.runtime ?? {}) as Record<string, unknown>;
   const fileSecurity = (fileCfg.security ?? {}) as Record<string, unknown>;
+  const fileTransport = (fileCfg.transport ?? {}) as Record<string, unknown>;
   const fileSkills = (fileCfg.skills ?? {}) as Record<string, unknown>;
   const fileProcesses = (fileCfg.processes ?? {}) as Record<string, unknown>;
   const fileProviders = (fileCfg.providers ?? {}) as Record<string, Record<string, unknown>>;
@@ -251,7 +253,7 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
 
   const merged = {
     serverName: typeof fileCfg.serverName === "string" ? fileCfg.serverName : "gemini-use",
-    serverVersion: typeof fileCfg.serverVersion === "string" ? fileCfg.serverVersion : "0.7.3",
+    serverVersion: typeof fileCfg.serverVersion === "string" ? fileCfg.serverVersion : SERVER_VERSION,
     runtime: {
       ...fileRuntime,
       maxOutputChars,
@@ -261,6 +263,9 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
       ...fileSecurity,
       allowedRoots,
       allowAllPaths,
+    },
+    transport: {
+      ...fileTransport,
     },
     skills: {
       ...fileSkills,

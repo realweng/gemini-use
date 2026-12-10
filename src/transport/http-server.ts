@@ -32,7 +32,8 @@ function hasProxyHeaders(req: IncomingMessage): boolean {
       req.headers["x-forwarded-proto"] ||
       req.headers["forwarded"] ||
       req.headers["cf-connecting-ip"] ||
-      req.headers["tailscale-user-login"]
+      req.headers["tailscale-user-login"] ||
+      req.headers["tailscale-funnel-request"]
   );
 }
 
@@ -110,9 +111,10 @@ export async function startHttpDaemon(
   closeAllOAuthSessions: () => void;
   close: () => Promise<void>;
 }> {
-  const defaultHost = options.oauth ? "127.0.0.1" : "localhost";
+  const defaultHost = "127.0.0.1";
   const host = options.host ?? process.env.GEMINI_USE_HOST ?? defaultHost;
-  const port = options.port ?? Number(process.env.GEMINI_USE_PORT ?? 3847);
+  const defaultPort = options.oauth ? 3847 : 3848;
+  const port = options.port ?? Number(process.env.GEMINI_USE_PORT ?? defaultPort);
   const authToken = options.authToken ?? process.env.GEMINI_USE_AUTH_TOKEN;
   const oauth = options.oauth;
 
@@ -145,6 +147,15 @@ export async function startHttpDaemon(
         return;
       }
 
+      // Runtime zero-latency TOCTOU guard: block proxied / Funnel / non-loopback Host on non-OAuth local daemon
+      if (!oauth && (hasProxyHeaders(req) || !isAllowedHostHeader(req.headers.host, actualPort))) {
+        sendJson(res, 403, {
+          error:
+            "Forbidden: proxied, Funnel, or non-loopback Host requests are rejected on unauthenticated local daemon.",
+        });
+        return;
+      }
+
       const urlObj = new URL(req.url ?? "/", `http://${host}:${actualPort}`);
       const isPublicHost =
         Boolean(oauth) && req.headers.host?.trim().toLowerCase() === oauth!.publicHost;
@@ -152,8 +163,8 @@ export async function startHttpDaemon(
         isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req) && !isPublicHost;
 
       if (urlObj.pathname === "/health" && req.method === "GET") {
-        // Minimize /health output for proxied/Funnel requests; keep full identity for local --bridge
-        if (oauth && !isDirectLocal) {
+        // Minimize /health output for proxied/Funnel requests; keep full identity for direct local probes
+        if (!isDirectLocal) {
           sendJson(res, 200, { ok: true });
           return;
         }
@@ -161,6 +172,7 @@ export async function startHttpDaemon(
           ok: true,
           name: core.config.serverName,
           version: core.config.serverVersion,
+          authMode: oauth ? "oauth" : "none",
           activeSessions: sessions.size,
           activeTasks: core.taskManager.getActiveCount(),
           activeProcesses: core.processRegistry.getActiveCount(),
@@ -183,33 +195,24 @@ export async function startHttpDaemon(
       let authenticatedFamilyId: string | undefined;
       if (oauth) {
         const authHeader = req.headers.authorization ?? "";
-        // Allow local unproxied --bridge using static authToken if configured
-        const staticLocalOk =
-          Boolean(authToken) &&
-          isDirectLocal &&
-          authHeader.startsWith("Bearer ") &&
-          safeEqual(authHeader.slice("Bearer ".length).trim(), authToken!);
-
-        if (!staticLocalOk) {
-          const check = oauth.verifyBearerHeader(authHeader);
-          if (!check.valid) {
-            const hasToken = authHeader.startsWith("Bearer ");
-            sendJson(
-              res,
-              401,
-              {
-                error: check.error ?? "invalid_token",
-                error_description: check.errorDescription ?? "Unauthorized",
-              },
-              {
-                "WWW-Authenticate": oauth.getWwwAuthenticateHeader(hasToken),
-                "Cache-Control": "no-store",
-              }
-            );
-            return;
-          }
-          authenticatedFamilyId = check.familyId;
+        const check = oauth.verifyBearerHeader(authHeader);
+        if (!check.valid) {
+          const hasToken = authHeader.startsWith("Bearer ");
+          sendJson(
+            res,
+            401,
+            {
+              error: check.error ?? "invalid_token",
+              error_description: check.errorDescription ?? "Unauthorized",
+            },
+            {
+              "WWW-Authenticate": oauth.getWwwAuthenticateHeader(hasToken),
+              "Cache-Control": "no-store",
+            }
+          );
+          return;
         }
+        authenticatedFamilyId = check.familyId;
       } else if (authToken) {
         const authHeader = req.headers.authorization ?? "";
         const provided = authHeader.startsWith("Bearer ")

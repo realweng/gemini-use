@@ -92,6 +92,17 @@ export function computeEndpointHash(daemonUrl: string): string {
   return crypto.createHash("sha256").update(`${host}:${port}`).digest("hex").slice(0, 10);
 }
 
+export class OAuthDaemonMismatchError extends Error {
+  constructor(healthUrl: string) {
+    super(
+      `An OAuth-protected gemini-use daemon is already running at ${healthUrl}. ` +
+        `Local --bridge mode cannot connect to an OAuth daemon. ` +
+        `Use the dedicated local port (default 3848, e.g. GEMINI_USE_DAEMON_URL=http://127.0.0.1:3848/mcp) or connect Gemini Desktop directly to the Remote HTTPS MCP URL.`
+    );
+    this.name = "OAuthDaemonMismatchError";
+  }
+}
+
 export async function probeDaemonHealth(healthUrl: string, timeoutMs = 800): Promise<boolean> {
   if (timeoutMs <= 0) return false;
   try {
@@ -104,9 +115,18 @@ export async function probeDaemonHealth(healthUrl: string, timeoutMs = 800): Pro
       await res.body?.cancel().catch(() => {});
       return false;
     }
-    const body = (await res.json()) as { ok?: unknown; name?: unknown };
-    return body?.ok === true && body?.name === EXPECTED_SERVICE_NAME;
-  } catch {
+    const body = (await res.json()) as { ok?: unknown; name?: unknown; authMode?: unknown };
+    if (body?.ok === true && body?.name === EXPECTED_SERVICE_NAME) {
+      if (body.authMode === "oauth") {
+        throw new OAuthDaemonMismatchError(healthUrl);
+      }
+      return true;
+    }
+    return false;
+  } catch (err) {
+    if (err instanceof OAuthDaemonMismatchError) {
+      throw err;
+    }
     return false;
   }
 }
@@ -168,7 +188,7 @@ function spawnDetachedDaemon(opts: {
   const logFd = fs.openSync(opts.logPath, "a", 0o600);
   let child;
   try {
-    child = spawn(process.execPath, [opts.entryScriptPath, "--daemon"], {
+    child = spawn(process.execPath, [opts.entryScriptPath, "--daemon", "--local"], {
       detached: true,
       windowsHide: true,
       stdio: ["ignore", logFd, logFd],
@@ -491,13 +511,13 @@ export async function startStdioBridge(options: StdioBridgeOptions): Promise<voi
   });
 
   const upstreamClient = new Client(
-    { name: "gemini-use-bridge", version: "0.7.3" },
+    { name: "gemini-use-bridge", version: "0.8.0" },
     { capabilities: {} }
   );
   await upstreamClient.connect(upstreamTransport);
 
   const localServer = new Server(
-    { name: "gemini-use-bridge", version: "0.7.3" },
+    { name: "gemini-use-bridge", version: "0.8.0" },
     { capabilities: { tools: {} } }
   );
 

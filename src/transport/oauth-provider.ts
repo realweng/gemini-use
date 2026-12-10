@@ -124,8 +124,11 @@ function sendOAuthHtml(res: ServerResponse, status: number, html: string, extraH
     "Content-Type": "text/html; charset=utf-8",
     "Cache-Control": "no-store",
     Pragma: "no-cache",
+    // Note: omit `form-action 'self'` because Chromium enforces `form-action`
+    // across the entire 302 redirect chain of a form POST, which silently blocks
+    // OAuth callbacks to external redirect_uris (e.g. oauth-redirect.googleusercontent.com).
     "Content-Security-Policy":
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "same-origin",
     ...extraHeaders,

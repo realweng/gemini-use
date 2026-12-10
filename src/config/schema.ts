@@ -97,11 +97,28 @@ export const ProcessesConfigSchema = z.object({
   logMaxBytes: z.number().int().min(65_536).max(50 * 1024 * 1024).default(5 * 1024 * 1024),
 });
 
+export const MIN_PORT = 1024;
+export const MAX_PORT = 65535;
+export const SERVER_VERSION = "0.8.0";
+
+export const TransportConfigSchema = z
+  .object({
+    mode: z.enum(["remote", "local"]).default("remote"),
+    remotePort: z.number().int().min(MIN_PORT).max(MAX_PORT).default(3847),
+    localPort: z.number().int().min(MIN_PORT).max(MAX_PORT).default(3848),
+  })
+  .refine((c) => c.remotePort !== c.localPort, {
+    message: "transport.remotePort and transport.localPort must differ",
+  });
+
+export type TransportConfig = z.infer<typeof TransportConfigSchema>;
+
 export const GlobalConfigSchema = z.object({
   serverName: z.string().default("gemini-use"),
-  serverVersion: z.string().default("0.7.3"),
+  serverVersion: z.string().default(SERVER_VERSION),
   runtime: RuntimeConfigSchema,
   security: SecurityConfigSchema,
+  transport: TransportConfigSchema.default({}),
   skills: SkillsConfigSchema.default({}),
   processes: ProcessesConfigSchema.default({}),
   workspaces: z.record(WorkspaceConfigSchema).default({}),
@@ -124,6 +141,7 @@ export const FORBIDDEN_REPO_KEYS = new Set([
   "allowedRoots",
   "allowAllPaths",
   "security",
+  "transport",
   "skills",
   "processes",
   "providers",

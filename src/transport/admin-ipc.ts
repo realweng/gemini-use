@@ -12,6 +12,8 @@ export interface AdminIpcPaths {
   isNamedPipe: boolean;
 }
 
+export const MAX_POSIX_SOCKET_PATH_BYTES = 100;
+
 export function resolveAdminIpcPaths(stateDir: string): AdminIpcPaths {
   const runDir = path.join(stateDir, "run");
   const secretPath = path.join(runDir, "admin.secret");
@@ -24,8 +26,14 @@ export function resolveAdminIpcPaths(stateDir: string): AdminIpcPaths {
       isNamedPipe: true,
     };
   }
+  const endpoint = path.join(runDir, "admin.sock");
+  if (Buffer.byteLength(endpoint, "utf8") >= MAX_POSIX_SOCKET_PATH_BYTES) {
+    throw new Error(
+      `Admin IPC socket path exceeds macOS/POSIX ${MAX_POSIX_SOCKET_PATH_BYTES}-byte limit (${Buffer.byteLength(endpoint, "utf8")} bytes): "${endpoint}". Shorten GEMINI_USE_STATE_DIR (e.g. ~/.gemini-use/state).`
+    );
+  }
   return {
-    endpoint: path.join(runDir, "admin.sock"),
+    endpoint,
     secretPath,
     isNamedPipe: false,
   };

@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { getArgValue, handleCliSubcommand, parsePortArg } from "./cli/remote-commands.js";
+import {
+  getArgValue,
+  handleCliSubcommand,
+  resolveRuntimeConfig,
+} from "./cli/remote-commands.js";
 import { loadGlobalConfig } from "./config/loader.js";
 import { registerProcessCleanupHooks } from "./runtime/process-group.js";
 import { createMcpServerForRuntime, createRuntimeCore } from "./server.js";
@@ -8,7 +12,7 @@ import { startHttpDaemon } from "./transport/http-server.js";
 import { OAuthProvider } from "./transport/oauth-provider.js";
 import { loadRemoteConfig } from "./transport/service-manager.js";
 import { startStdioBridge } from "./transport/stdio-bridge.js";
-import { detectTailscaleFunnel } from "./transport/tailscale.js";
+import { checkPortExposedByFunnel } from "./transport/tailscale.js";
 
 function resolveMode(argv: string[]): "stdio" | "daemon" | "bridge" {
   if (argv.includes("--daemon") || process.env.GEMINI_USE_MODE === "daemon") {
@@ -24,34 +28,6 @@ function resolveMode(argv: string[]): "stdio" | "daemon" | "bridge" {
   return "stdio";
 }
 
-function isOAuthRequested(argv: string[]): boolean {
-  if (argv.includes("--oauth")) return true;
-  const env = process.env.GEMINI_USE_OAUTH?.trim().toLowerCase();
-  return env === "true" || env === "1" || env === "yes";
-}
-
-async function resolveOAuthPublicUrl(
-  argv: string[],
-  stateDir: string,
-  port: number
-): Promise<string> {
-  const explicit = getArgValue(argv, "--public-url") ?? process.env.GEMINI_USE_PUBLIC_URL?.trim();
-  if (explicit) return explicit;
-
-  const saved = loadRemoteConfig(stateDir);
-  if (saved?.publicUrl) return saved.publicUrl;
-
-  const funnelPort = parsePortArg(getArgValue(argv, "--funnel-port"), 443, "--funnel-port");
-  const detected = await detectTailscaleFunnel(port, funnelPort);
-  if (detected.publicUrl) {
-    return detected.publicUrl;
-  }
-
-  throw new Error(
-    `OAuth mode requires a public HTTPS URL. Run \`gemini-use remote init\` (for Tailscale Funnel) or pass --public-url <https://...>.\n${detected.diagnostics.join("\n")}`
-  );
-}
-
 async function main() {
   const argv = process.argv.slice(2);
   if (await handleCliSubcommand(argv)) {
@@ -60,9 +36,11 @@ async function main() {
 
   registerProcessCleanupHooks();
   const mode = resolveMode(argv);
+  const config = loadGlobalConfig();
 
   if (mode === "bridge") {
-    const daemonUrl = process.env.GEMINI_USE_DAEMON_URL ?? "http://localhost:3847/mcp";
+    const daemonUrl =
+      process.env.GEMINI_USE_DAEMON_URL ?? `http://127.0.0.1:${config.transport.localPort}/mcp`;
     await startStdioBridge({
       daemonUrl,
       authToken: process.env.GEMINI_USE_AUTH_TOKEN,
@@ -70,7 +48,6 @@ async function main() {
     return;
   }
 
-  const config = loadGlobalConfig();
   const core = createRuntimeCore(config, { isDaemonMode: mode === "daemon" });
   const { orphanedReconciled, expiredPurged } = await core.taskManager.init();
   await core.processRegistry.init();
@@ -84,17 +61,43 @@ async function main() {
   };
 
   if (mode === "daemon") {
-    const port = parsePortArg(
-      getArgValue(argv, "--port") ?? process.env.GEMINI_USE_PORT,
-      3847,
-      "--port"
-    );
+    const savedRemote = loadRemoteConfig(config.runtime.stateDir);
+    const resolved = resolveRuntimeConfig({
+      argv,
+      transport: config.transport,
+      savedRemote,
+    });
+
+    // Fail-closed guard: never bind a non-OAuth HTTP daemon onto a port exposed by Tailscale Funnel
+    if (!resolved.oauth && process.env.GEMINI_USE_SKIP_FUNNEL_CHECK !== "1") {
+      const exposure = await checkPortExposedByFunnel(resolved.port, savedRemote?.tailscaleBin);
+      if (exposure.status === "active") {
+        await shutdownAll();
+        throw new Error(
+          `Refusing to start unauthenticated local daemon on port ${resolved.port}: Tailscale Funnel is currently exposing this port on external port(s) [${exposure.exposedPorts.join(", ")}]. ` +
+            "Run `gemini-use remote disable`, start with `--oauth`, or choose a different local port."
+        );
+      }
+      if (exposure.status === "error") {
+        await shutdownAll();
+        throw new Error(
+          `Refusing to start unauthenticated local daemon on port ${resolved.port}: failed to verify Tailscale Funnel exposure (${exposure.detail ?? "unknown error"}). ` +
+            "Verify Tailscale status, or set GEMINI_USE_SKIP_FUNNEL_CHECK=1 if you are certain Funnel is not exposing this port."
+        );
+      }
+    }
+
     let oauthProvider: OAuthProvider | undefined;
     let closeFamilyRef: ((familyId: string) => void) | undefined;
     let closeAllRef: (() => void) | undefined;
 
-    if (isOAuthRequested(argv)) {
-      const publicUrl = await resolveOAuthPublicUrl(argv, config.runtime.stateDir, port);
+    if (resolved.oauth) {
+      if (!resolved.publicUrl) {
+        await shutdownAll();
+        throw new Error(
+          "OAuth mode requires a public HTTPS URL. Run `gemini-use remote init` or pass --public-url <https://...>."
+        );
+      }
       const redirectRaw =
         getArgValue(argv, "--oauth-redirect-uris") ?? process.env.GEMINI_USE_OAUTH_REDIRECT_URIS;
       const allowedRedirectUris = redirectRaw
@@ -105,7 +108,7 @@ async function main() {
         : undefined;
 
       oauthProvider = new OAuthProvider({
-        publicUrl,
+        publicUrl: resolved.publicUrl,
         stateDir: config.runtime.stateDir,
         allowedRedirectUris,
         preconfiguredClientId: process.env.GEMINI_USE_OAUTH_CLIENT_ID,
@@ -116,7 +119,8 @@ async function main() {
     }
 
     const daemon = await startHttpDaemon(core, {
-      port,
+      host: resolved.host,
+      port: resolved.port,
       oauth: oauthProvider,
       stateDir: config.runtime.stateDir,
     });

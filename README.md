@@ -161,11 +161,26 @@ Settings load in this order, from lowest to highest priority: built-in defaults,
 
 > Repo-level `.gemini-use.yaml` only allows `defaultProvider`, `defaultIsolation`, and `maxOutputChars`. Security and execution keys (`allowedRoots`, `allowAllPaths`, `security`, `skills`, `processes`, `providers`, `mcpServers`, `stateDir`, `runtime`) are ignored so opening an untrusted repo cannot grant itself extra permissions.
 
-### Step 3. Connect to Gemini App (macOS / Linux & Windows)
+### Step 3. Connect to Gemini App (Unified Recommended Setup: macOS / Windows / Linux)
 
-#### A. macOS / Linux (Native Local MCP, No Tailscale Needed)
+#### A. Recommended Across All Platforms: Tailscale Funnel + Built-in OAuth 2.0 + OS Service (Port `3847`)
 
-macOS Gemini App talks to local MCP servers directly. Use **`--bridge` mode** so it probes `/health` on startup and spawns or reuses a shared local daemon across chats.
+Using **Remote HTTPS MCP + OAuth 2.0** via Tailscale Funnel with an OS background service (`LaunchAgent` on macOS, `Task Scheduler` on Windows, `systemd --user` on Linux) is the unified recommended setup for **macOS, Windows, and Linux Gemini Desktop App**:
+- **Per-tool Always Allow on macOS & Windows**: Gemini App's Remote MCP connection supports full per-tool **Always Allow** permission management (local `stdio`/`--bridge` on macOS currently does not).
+- **Native user background service**: Running via `LaunchAgent` on macOS keeps Login Keychain, system TLS trust, SSH, and `gh` working out of the box.
+- **Fail-closed port isolation**: Remote OAuth owns default port **`3847`**; local `--bridge` owns default port **`3848`**. Non-OAuth daemons refuse to bind if Tailscale Funnel exposes their port.
+
+Quick start on **macOS / Linux**:
+```bash
+node ./dist/index.js remote init    # Verifies OAuth on 127.0.0.1:3847, installs OS service, then enables Funnel
+node ./dist/index.js remote doctor  # Cross-checks service, loopback /health, Tailscale & Funnel
+node ./dist/index.js oauth pair     # Opens a 5-minute pairing window & prints URL + 8-char Passcode
+```
+Then in Gemini Desktop: **Customize → Connected Apps → + Custom** → paste `https://<device>.<tailnet>.ts.net/mcp` and approve with the Passcode. To tear down cleanly later, run `node ./dist/index.js remote disable` (add `--revoke-all` to also wipe tokens).
+
+#### A2. Local Alternative (`stdio` / `--bridge` on Port `3848`)
+
+If you prefer local MCP without Tailscale (e.g., Antigravity, Gemini CLI, or offline macOS/Linux), use **`stdio`** (default) or **`--bridge` mode** on port **`3848`**:
 
 ```json
 {
@@ -174,14 +189,14 @@ macOS Gemini App talks to local MCP servers directly. Use **`--bridge` mode** so
       "command": "/usr/local/bin/node",
       "args": ["/path/to/gemini-use/dist/index.js", "--bridge"],
       "env": {
-        "GEMINI_USE_DAEMON_URL": "http://localhost:3847/mcp"
+        "GEMINI_USE_DAEMON_URL": "http://127.0.0.1:3848/mcp"
       }
     }
   }
 }
 ```
 
-> **macOS Sandbox Note** A daemon spawned directly by Gemini App inherits macOS Seatbelt restrictions, which block Login Keychain and system TLS trust checks (causing `gh` or SSH to fail with `x509: OSStatus -26276` or `HTTP 401`). When you need unsandboxed execution, start `npm run daemon` in your own terminal and `--bridge` will attach to it automatically.
+> **macOS Sandbox Note** A local daemon spawned directly by Gemini App inherits macOS Seatbelt restrictions (affecting Login Keychain and TLS trust for `gh`/SSH). Start `node dist/index.js --daemon --local` in your own terminal, or use the recommended **LaunchAgent + OAuth** setup above.
 
 #### B. Windows Complete Setup & Connection Runbook (Agent-Executable)
 
@@ -274,22 +289,24 @@ Write this to `%USERPROFILE%\.gemini\config\mcp_config.json` (Antigravity) or `%
 In a new Gemini Desktop chat, send:
 > Call `agent_list_providers(check_health: true)` and list which local coding agents are ready.
 
-> **Tool approval & "Always Allow" in Gemini App**: The first time Gemini App invokes an MCP tool (such as `shell_exec` or `fs_edit`), it shows a client-side confirmation card:
-> - **Manage permissions in one place**: Click **View permissions** on the confirmation card, or go to **Customize → Connected Apps → `Gemini Use` → `...` → Manage permissions** to set frequently used tools (`fs_read`, `fs_edit`, `shell_exec`, `git_*`, etc.) to **Always allow**.
-> - **Remember per tool**: Alternatively, click **Always allow** the first time each tool prompts; once approved, it won't ask again.
+> **Tool approval & "Always Allow" in Gemini App (Windows vs macOS)**: The first time Gemini App invokes an MCP tool (such as `shell_exec` or `fs_edit`), it shows a client-side confirmation card:
+> - **Windows Gemini App**: Supports both per-tool confirmation cards and a centralized permissions page — click **View permissions** on the card, or go to **Customize → Connected Apps → `Gemini Use` → `...` → Manage permissions** to toggle frequently used tools to **Always allow** in one place.
+> - **macOS Gemini App**: Does not have a centralized Manage permissions page; instead, each tool prompts on first invocation with **Allow once / Always allow / Deny** (available on Remote HTTPS + OAuth 2.0 connections). Click **Always allow** once per tool and it won't ask again in future chats.
 > - **Safety tip**: If you enable `allowAllPaths: true` together with **Always allow** on `shell_exec` / `fs_edit`, ask Gemini to run `git_checkpoint` before large refactors so you can always revert cleanly with `git_rollback`.
 
 Day-2 management commands:
 ```powershell
+& $NODE22 .\dist\index.js remote doctor      # Cross-check OS service, loopback OAuth health, Tailscale & Funnel
+& $NODE22 .\dist\index.js remote disable     # Cleanly disable Funnel, uninstall OS service & remove remote.json (--revoke-all)
 & $NODE22 .\dist\index.js oauth status       # Check daemon, public URL, pairing state & paired clients
 & $NODE22 .\dist\index.js oauth pair         # Open a 5-minute pairing window (supports --ttl <seconds>)
 & $NODE22 .\dist\index.js oauth close        # Close the active pairing window early
 & $NODE22 .\dist\index.js oauth revoke <id>  # Revoke a specific OAuth client and its sessions
 & $NODE22 .\dist\index.js oauth revoke-all   # Emergency revoke all remote tokens & active sessions
-& $NODE22 .\dist\index.js service install    # Install background auto-start service (--oauth / --port / --public-url)
+& $NODE22 .\dist\index.js service install    # Install background auto-start service (--oauth / --local / --port / --public-url)
 & $NODE22 .\dist\index.js service status     # Check Windows Scheduled Task / macOS LaunchAgent / Linux systemd --user
 & $NODE22 .\dist\index.js service restart    # Restart background daemon
-& $NODE22 .\dist\index.js service uninstall  # Remove background auto-start service
+& $NODE22 .\dist\index.js service uninstall  # Remove background auto-start service (blocked if Funnel active unless --force)
 ```
 
 #### C. Linux & WSL2 (Windows Gemini Desktop -> WSL2 Dev Environment)

@@ -3,13 +3,15 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadGlobalConfig } from "../../src/config/loader.js";
 import { createRuntimeCore } from "../../src/server.js";
 import { callAdminIpc } from "../../src/transport/admin-ipc.js";
 import { startHttpDaemon } from "../../src/transport/http-server.js";
-import { sha256Base64Url } from "../../src/transport/oauth-crypto.js";
+import { hashClientSecret, sha256Base64Url, sha256Hex } from "../../src/transport/oauth-crypto.js";
 import { OAuthProvider } from "../../src/transport/oauth-provider.js";
+import { OAuthStore } from "../../src/transport/oauth-store.js";
 
 const tmpDirs: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -125,7 +127,7 @@ describe("MCP OAuth 2.0 + Headless Admin IPC", () => {
     expect(authGet.status).toBe(403);
   });
 
-  it("completes full Admin IPC pair -> DCR -> CSRF+Passcode approve -> PKCE token -> /mcp -> refresh rotation & reuse detection", async () => {
+  it("completes full Admin IPC pair -> DCR -> PKCE -> stable refresh token, concurrent retries & family revocation (client_secret_post)", async () => {
     const { baseUrl, publicUrl, stateDir } = await setupOAuthDaemon();
 
     // 1. Open 5-min pairing window via physically isolated Admin IPC
@@ -247,7 +249,36 @@ describe("MCP OAuth 2.0 + Headless Admin IPC", () => {
     });
     expect(mcpRes.status).toBe(200);
 
-    // 7. Refresh Token Rotation succeeds and issues a new pair
+    // 7. Wrong or missing client_secret is rejected with 401 invalid_client and does not wipe the family
+    const wrongSecretRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens1.refresh_token,
+        client_id: reg.client_id,
+        client_secret: "wrong-secret",
+      }).toString(),
+    });
+    expect(wrongSecretRes.status).toBe(401);
+    expect(((await wrongSecretRes.json()) as { error: string }).error).toBe("invalid_client");
+
+    const missingSecretRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: tokens1.refresh_token,
+        client_id: reg.client_id,
+      }).toString(),
+    });
+    expect(missingSecretRes.status).toBe(401);
+    expect(((await missingSecretRes.json()) as { error: string }).error).toBe("invalid_client");
+
+    // 8. Confidential client (client_secret_post) keeps a stable refresh_token across sequential & concurrent refreshes (Issue #5)
+    expect(typeof tokens1.refresh_token).toBe("string");
+    expect(tokens1.refresh_token.length).toBeGreaterThan(0);
+
     const refreshRes = await fetch(`${baseUrl}/oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -262,11 +293,90 @@ describe("MCP OAuth 2.0 + Headless Admin IPC", () => {
     const tokens2 = (await refreshRes.json()) as {
       access_token: string;
       refresh_token: string;
+      token_type: string;
+      expires_in: number;
+      scope: string;
     };
-    expect(tokens2.refresh_token).not.toBe(tokens1.refresh_token);
+    expect(tokens2.refresh_token).toBe(tokens1.refresh_token);
+    expect(tokens2.token_type).toBe("Bearer");
+    expect(tokens2.expires_in).toBeGreaterThan(0);
+    expect(tokens2.scope).toBe("mcp:tools");
 
-    // 8. Replaying the already-rotated refresh_token triggers Reuse Detection & revokes entire family
-    const replayRes = await fetch(`${baseUrl}/oauth/token`, {
+    // Concurrent Promise.all refreshes simulating distributed Google backend workers racing
+    const parallelResponses = await Promise.all(
+      [0, 1, 2].map(() =>
+        fetch(`${baseUrl}/oauth/token`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: tokens1.refresh_token,
+            client_id: reg.client_id,
+            client_secret: reg.client_secret,
+          }).toString(),
+        })
+      )
+    );
+    for (const r of parallelResponses) expect(r.status).toBe(200);
+    const parallelTokens = (await Promise.all(parallelResponses.map((r) => r.json()))) as Array<{
+      access_token: string;
+      refresh_token: string;
+    }>;
+    for (const t of parallelTokens) expect(t.refresh_token).toBe(tokens1.refresh_token);
+    const tokens3 = parallelTokens[0]!;
+    const allAccessTokens = [
+      tokens1.access_token,
+      tokens2.access_token,
+      ...parallelTokens.map((t) => t.access_token),
+    ];
+    expect(new Set(allAccessTokens).size).toBe(5);
+
+    const initMcpWith = (accessToken: string) =>
+      fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+          },
+        }),
+      });
+
+    // Prior & freshly minted access_tokens all work before revoke
+    expect((await initMcpWith(tokens1.access_token)).status).toBe(200);
+    expect((await initMcpWith(tokens2.access_token)).status).toBe(200);
+    expect((await initMcpWith(tokens3.access_token)).status).toBe(200);
+
+    // 9. Explicit /oauth/revoke revokes ALL access_tokens and the refresh_token in the family
+    const revokeRes = await fetch(`${baseUrl}/oauth/revoke`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: reg.client_id,
+        client_secret: reg.client_secret,
+        token: tokens1.refresh_token,
+      }).toString(),
+    });
+    expect(revokeRes.status).toBe(200);
+
+    for (const at of [tokens1.access_token, tokens2.access_token, tokens3.access_token]) {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${at}` },
+        body: "{}",
+      });
+      expect(res.status).toBe(401);
+    }
+    const postRevokeRefresh = await fetch(`${baseUrl}/oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -276,15 +386,214 @@ describe("MCP OAuth 2.0 + Headless Admin IPC", () => {
         client_secret: reg.client_secret,
       }).toString(),
     });
-    expect(replayRes.status).toBe(400);
+    expect(postRevokeRefresh.status).toBe(400);
+    expect(((await postRevokeRefresh.json()) as { error: string }).error).toBe("invalid_grant");
+  });
 
-    // New access_token from the compromised family is now rejected on /mcp
-    const revokedMcp = await fetch(`${baseUrl}/mcp`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${tokens2.access_token}` },
-      body: "{}",
+  it("enforces strict refresh token rotation & reuse detection for public clients (auth=none)", async () => {
+    const { baseUrl, publicUrl, oauth } = await setupOAuthDaemon();
+
+    const now = Date.now();
+    oauth.store.upsertClient({
+      clientId: "pub_cli",
+      clientSecretHash: null,
+      clientName: "Public Client",
+      redirectUris: ["https://gemini.google.com/callback"],
+      tokenEndpointAuth: "none",
+      createdAt: now,
+      revokedAt: null,
     });
-    expect(revokedMcp.status).toBe(401);
+    const pair1 = oauth.store.issueTokenPair({
+      clientId: "pub_cli",
+      resource: `${publicUrl}/mcp`,
+      scope: "mcp:tools",
+      accessTokenTtlSec: 300,
+      refreshTokenTtlSec: 3600,
+    });
+
+    // 1. Public client refresh rotates refresh_token
+    const refreshRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: pair1.refreshToken,
+        client_id: "pub_cli",
+      }).toString(),
+    });
+    expect(refreshRes.status).toBe(200);
+    const pair2 = (await refreshRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+    expect(pair2.refresh_token).not.toBe(pair1.refreshToken);
+
+    // 2. Replaying old refresh_token triggers Reuse Detection & revokes entire family (access + rotated refresh)
+    const replayRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: pair1.refreshToken,
+        client_id: "pub_cli",
+      }).toString(),
+    });
+    expect(replayRes.status).toBe(400);
+    expect(((await replayRes.json()) as { error: string }).error).toBe("invalid_grant");
+
+    for (const at of [pair1.accessToken, pair2.access_token]) {
+      const revokedMcp = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${at}` },
+        body: "{}",
+      });
+      expect(revokedMcp.status).toBe(401);
+    }
+
+    const pair2RefreshRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: pair2.refresh_token,
+        client_id: "pub_cli",
+      }).toString(),
+    });
+    expect(pair2RefreshRes.status).toBe(400);
+    expect(((await pair2RefreshRes.json()) as { error: string }).error).toBe("invalid_grant");
+  });
+
+  it("supports client_secret_basic stable refresh, blocks legacy consumed-token resurrection, and enforces family_created_at TTL cap (Issue #5 EGM)", async () => {
+    const { baseUrl, publicUrl, stateDir, oauth } = await setupOAuthDaemon();
+    const now = Date.now();
+    const rawSecret = "gu_sec_basic_test_secret";
+
+    oauth.store.upsertClient({
+      clientId: "basic_cli",
+      clientSecretHash: hashClientSecret(rawSecret),
+      clientName: "Basic Confidential Client",
+      redirectUris: ["https://gemini.google.com/callback"],
+      tokenEndpointAuth: "client_secret_basic",
+      createdAt: now,
+      revokedAt: null,
+    });
+    const pair1 = oauth.store.issueTokenPair({
+      clientId: "basic_cli",
+      resource: `${publicUrl}/mcp`,
+      scope: "mcp:tools",
+      accessTokenTtlSec: 300,
+      refreshTokenTtlSec: 3600,
+    });
+
+    const basicHeader = `Basic ${Buffer.from(`basic_cli:${rawSecret}`).toString("base64")}`;
+
+    // 1. client_secret_basic keeps a stable refresh_token without client_secret in body
+    const r1 = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: {
+        authorization: basicHeader,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: pair1.refreshToken,
+      }).toString(),
+    });
+    expect(r1.status).toBe(200);
+    const b1 = (await r1.json()) as { access_token: string; refresh_token: string };
+    expect(b1.refresh_token).toBe(pair1.refreshToken);
+    expect(b1.access_token).not.toBe(pair1.accessToken);
+
+    // 2. Pre-upgrade legacy consumed_at != NULL confidential refresh token is rejected without wiping the live family
+    const legacyRaw = "gu_rt_legacy_consumed_token";
+    const rawDb = new DatabaseSync(path.join(stateDir, "oauth.db"));
+    try {
+      rawDb
+        .prepare(`
+          INSERT INTO oauth_tokens (
+            token_hash, token_type, family_id, client_id, resource, scope,
+            issued_at, family_created_at, expires_at, consumed_at, revoked_at
+          ) VALUES (?, 'refresh', ?, 'basic_cli', ?, 'mcp:tools', ?, ?, ?, ?, NULL)
+        `)
+        .run(
+          sha256Hex(legacyRaw),
+          pair1.familyId,
+          `${publicUrl}/mcp`,
+          now - 60_000,
+          now - 60_000,
+          now + 3600_000,
+          now - 10_000
+        );
+    } finally {
+      rawDb.close();
+    }
+
+    const legacyRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: {
+        authorization: basicHeader,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: legacyRaw,
+      }).toString(),
+    });
+    expect(legacyRes.status).toBe(400);
+    expect(((await legacyRes.json()) as { error: string }).error).toBe("invalid_grant");
+
+    // Active refresh token in the same family still works
+    const activeAfterLegacy = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: {
+        authorization: basicHeader,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: pair1.refreshToken,
+      }).toString(),
+    });
+    expect(activeAfterLegacy.status).toBe(200);
+
+    // Startup migration revokes legacy consumed confidential rows on reopen
+    const migratedStore = new OAuthStore(stateDir);
+    migratedStore.close();
+    const checkDb = new DatabaseSync(path.join(stateDir, "oauth.db"));
+    try {
+      const row = checkDb
+        .prepare("SELECT revoked_at FROM oauth_tokens WHERE token_hash = ?")
+        .get(sha256Hex(legacyRaw)) as { revoked_at: number | null };
+      expect(row.revoked_at).not.toBeNull();
+    } finally {
+      checkDb.close();
+    }
+
+    // 3. family_created_at enforces maxRefreshFamilyTtlSec (90d) hard cap even after purgeExpired()
+    const capDb = new DatabaseSync(path.join(stateDir, "oauth.db"));
+    try {
+      const ninetyOneDaysAgo = Date.now() - 91 * 24 * 3600 * 1000;
+      capDb
+        .prepare("UPDATE oauth_tokens SET family_created_at = ? WHERE family_id = ?")
+        .run(ninetyOneDaysAgo, pair1.familyId);
+    } finally {
+      capDb.close();
+    }
+    oauth.store.purgeExpired();
+
+    const expiredFamilyRes = await fetch(`${baseUrl}/oauth/token`, {
+      method: "POST",
+      headers: {
+        authorization: basicHeader,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: pair1.refreshToken,
+      }).toString(),
+    });
+    expect(expiredFamilyRes.status).toBe(400);
+    expect(((await expiredFamilyRes.json()) as { error: string }).error).toBe("invalid_grant");
   });
 
   it("locks out pairing after repeated wrong passcodes and rejects bad Host headers with 421", async () => {

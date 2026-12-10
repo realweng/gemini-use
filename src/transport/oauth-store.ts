@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   resource            TEXT NOT NULL,
   scope               TEXT NOT NULL,
   issued_at           INTEGER NOT NULL,
+  family_created_at   INTEGER,
   expires_at          INTEGER NOT NULL,
   consumed_at         INTEGER,
   revoked_at          INTEGER
@@ -60,6 +61,7 @@ interface RawTokenRow {
   resource: string;
   scope: string;
   issued_at: number;
+  family_created_at: number | null;
   expires_at: number;
   consumed_at: number | null;
   revoked_at: number | null;
@@ -94,7 +96,36 @@ export class OAuthStore {
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA_SQL);
+    this.runMigrations();
     hardenPermissions(this.dbPath, false);
+  }
+
+  private runMigrations(): void {
+    const cols = this.db
+      .prepare("PRAGMA table_info(oauth_tokens)")
+      .all() as unknown as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "family_created_at")) {
+      this.db.exec("ALTER TABLE oauth_tokens ADD COLUMN family_created_at INTEGER;");
+    }
+    this.db.exec(`
+      UPDATE oauth_tokens
+      SET family_created_at = (
+        SELECT MIN(t2.issued_at) FROM oauth_tokens t2 WHERE t2.family_id = oauth_tokens.family_id
+      )
+      WHERE family_created_at IS NULL;
+    `);
+    // Prevent pre-v0.7.3 rotated-out confidential refresh tokens from being resurrected
+    this.db.exec(`
+      UPDATE oauth_tokens
+      SET revoked_at = COALESCE(revoked_at, consumed_at)
+      WHERE token_type = 'refresh'
+        AND consumed_at IS NOT NULL
+        AND revoked_at IS NULL
+        AND client_id IN (
+          SELECT client_id FROM oauth_clients
+          WHERE token_endpoint_auth != 'none' AND client_secret_hash IS NOT NULL
+        );
+    `);
   }
 
   upsertClient(client: OAuthClientRecord): void {
@@ -190,8 +221,8 @@ export class OAuthStore {
     const insertStmt = this.db.prepare(`
       INSERT INTO oauth_tokens (
         token_hash, token_type, family_id, client_id, resource, scope,
-        issued_at, expires_at, consumed_at, revoked_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+        issued_at, family_created_at, expires_at, consumed_at, revoked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
     `);
 
     this.db.exec("BEGIN");
@@ -204,6 +235,7 @@ export class OAuthStore {
         params.resource,
         params.scope,
         now,
+        now,
         now + params.accessTokenTtlSec * 1000
       );
       insertStmt.run(
@@ -213,6 +245,7 @@ export class OAuthStore {
         params.clientId,
         params.resource,
         params.scope,
+        now,
         now,
         now + params.refreshTokenTtlSec * 1000
       );
@@ -260,19 +293,25 @@ export class OAuthStore {
   }): RotateResult {
     const hash = sha256Hex(params.rawRefreshToken);
     const now = Date.now();
-    let auditEvent: { type: string; clientId: string; familyId: string } | null = null;
+    let auditEvent: { type: string; clientId: string; familyId: string; rotated: boolean } | null =
+      null;
     let result: RotateResult;
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const row = this.db
         .prepare(`
-          SELECT t.*
+          SELECT t.*, c.token_endpoint_auth, c.client_secret_hash
           FROM oauth_tokens t
           JOIN oauth_clients c ON c.client_id = t.client_id
           WHERE t.token_hash = ? AND t.token_type = 'refresh' AND c.revoked_at IS NULL
         `)
-        .get(hash) as unknown as RawTokenRow | undefined;
+        .get(hash) as unknown as
+        | (RawTokenRow & {
+            token_endpoint_auth: "none" | "client_secret_post" | "client_secret_basic";
+            client_secret_hash: string | null;
+          })
+        | undefined;
 
       if (!row) {
         this.db.exec("COMMIT");
@@ -291,19 +330,27 @@ export class OAuthStore {
         return { ok: false, error: "Refresh token has been revoked" };
       }
 
-      // Strict Refresh Token Reuse Detection: already consumed -> revoke entire family!
+      const isConfidential =
+        row.token_endpoint_auth !== "none" && Boolean(row.client_secret_hash);
+
+      // Never resurrect already-consumed tokens. Public clients trigger full-family revocation;
+      // confidential clients reject legacy pre-upgrade rotated tokens without wiping the live family.
       if (row.consumed_at !== null) {
-        this.db
-          .prepare("UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
-          .run(now, row.family_id);
+        if (!isConfidential) {
+          this.db
+            .prepare("UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
+            .run(now, row.family_id);
+          this.db.exec("COMMIT");
+          this.audit("reuse_detected", row.client_id, null, { familyId: row.family_id });
+          return {
+            ok: false,
+            reuseDetected: true,
+            familyId: row.family_id,
+            error: "Refresh token reuse detected; session family revoked",
+          };
+        }
         this.db.exec("COMMIT");
-        this.audit("reuse_detected", row.client_id, null, { familyId: row.family_id });
-        return {
-          ok: false,
-          reuseDetected: true,
-          familyId: row.family_id,
-          error: "Refresh token reuse detected; session family revoked",
-        };
+        return { ok: false, error: "Refresh token already consumed" };
       }
 
       if (row.expires_at <= now) {
@@ -311,13 +358,11 @@ export class OAuthStore {
         return { ok: false, error: "Refresh token expired" };
       }
 
+      const familyCreatedAt = Number(row.family_created_at ?? row.issued_at);
       let refreshExpiresAt = now + params.refreshTokenTtlSec * 1000;
+      let accessExpiresAt = now + params.accessTokenTtlSec * 1000;
       if (params.maxRefreshFamilyTtlSec && params.maxRefreshFamilyTtlSec > 0) {
-        const originRow = this.db
-          .prepare("SELECT MIN(issued_at) AS first_issued FROM oauth_tokens WHERE family_id = ?")
-          .get(row.family_id) as { first_issued: number | null } | undefined;
-        const firstIssued = Number(originRow?.first_issued ?? row.issued_at);
-        const familyDeadline = firstIssued + params.maxRefreshFamilyTtlSec * 1000;
+        const familyDeadline = familyCreatedAt + params.maxRefreshFamilyTtlSec * 1000;
         if (now >= familyDeadline) {
           this.db
             .prepare("UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL")
@@ -329,67 +374,123 @@ export class OAuthStore {
           };
         }
         refreshExpiresAt = Math.min(refreshExpiresAt, familyDeadline);
-      }
-
-      const consumeRes = this.db
-        .prepare(
-          "UPDATE oauth_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL"
-        )
-        .run(now, hash);
-      if (Number(consumeRes.changes ?? 0) !== 1) {
-        this.db.exec("ROLLBACK");
-        return { ok: false, error: "Refresh token state changed concurrently" };
+        accessExpiresAt = Math.min(accessExpiresAt, familyDeadline);
       }
 
       const accessToken = generateOpaqueToken("gu_at_", 32);
-      const refreshToken = generateOpaqueToken("gu_rt_", 32);
       const insertStmt = this.db.prepare(`
         INSERT INTO oauth_tokens (
           token_hash, token_type, family_id, client_id, resource, scope,
-          issued_at, expires_at, consumed_at, revoked_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+          issued_at, family_created_at, expires_at, consumed_at, revoked_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
       `);
-      insertStmt.run(
-        sha256Hex(accessToken),
-        "access",
-        row.family_id,
-        row.client_id,
-        row.resource,
-        row.scope,
-        now,
-        now + params.accessTokenTtlSec * 1000
-      );
-      insertStmt.run(
-        sha256Hex(refreshToken),
-        "refresh",
-        row.family_id,
-        row.client_id,
-        row.resource,
-        row.scope,
-        now,
-        refreshExpiresAt
-      );
-      this.db.exec("COMMIT");
 
-      auditEvent = { type: "token_refresh", clientId: row.client_id, familyId: row.family_id };
-      result = {
-        ok: true,
-        familyId: row.family_id,
-        pair: {
-          accessToken,
-          refreshToken,
+      if (isConfidential) {
+        // Confidential clients (RFC 6749 §6 / RFC 9700 §4.14.2) keep a stable refresh token
+        // so distributed backend workers retrying or racing never trigger false reuse_detected.
+        const updateRes = this.db
+          .prepare(
+            "UPDATE oauth_tokens SET expires_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL"
+          )
+          .run(refreshExpiresAt, hash);
+        if (Number(updateRes.changes ?? 0) !== 1) {
+          this.db.exec("ROLLBACK");
+          return { ok: false, error: "Refresh token state changed concurrently" };
+        }
+        insertStmt.run(
+          sha256Hex(accessToken),
+          "access",
+          row.family_id,
+          row.client_id,
+          row.resource,
+          row.scope,
+          now,
+          familyCreatedAt,
+          accessExpiresAt
+        );
+        this.db.exec("COMMIT");
+
+        auditEvent = {
+          type: "token_refresh",
+          clientId: row.client_id,
           familyId: row.family_id,
-          expiresIn: params.accessTokenTtlSec,
-          scope: row.scope,
-        },
-      };
+          rotated: false,
+        };
+        result = {
+          ok: true,
+          familyId: row.family_id,
+          pair: {
+            accessToken,
+            refreshToken: params.rawRefreshToken,
+            familyId: row.family_id,
+            expiresIn: Math.max(1, Math.floor((accessExpiresAt - now) / 1000)),
+            scope: row.scope,
+          },
+        };
+      } else {
+        const consumeRes = this.db
+          .prepare(
+            "UPDATE oauth_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND revoked_at IS NULL"
+          )
+          .run(now, hash);
+        if (Number(consumeRes.changes ?? 0) !== 1) {
+          this.db.exec("ROLLBACK");
+          return { ok: false, error: "Refresh token state changed concurrently" };
+        }
+
+        const refreshToken = generateOpaqueToken("gu_rt_", 32);
+        insertStmt.run(
+          sha256Hex(accessToken),
+          "access",
+          row.family_id,
+          row.client_id,
+          row.resource,
+          row.scope,
+          now,
+          familyCreatedAt,
+          accessExpiresAt
+        );
+        insertStmt.run(
+          sha256Hex(refreshToken),
+          "refresh",
+          row.family_id,
+          row.client_id,
+          row.resource,
+          row.scope,
+          now,
+          familyCreatedAt,
+          refreshExpiresAt
+        );
+        this.db.exec("COMMIT");
+
+        auditEvent = {
+          type: "token_refresh",
+          clientId: row.client_id,
+          familyId: row.family_id,
+          rotated: true,
+        };
+        result = {
+          ok: true,
+          familyId: row.family_id,
+          pair: {
+            accessToken,
+            refreshToken,
+            familyId: row.family_id,
+            expiresIn: Math.max(1, Math.floor((accessExpiresAt - now) / 1000)),
+            scope: row.scope,
+          },
+        };
+      }
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
     }
 
     if (auditEvent) {
-      this.audit(auditEvent.type, auditEvent.clientId, null, { familyId: auditEvent.familyId });
+      this.audit(auditEvent.type, auditEvent.clientId, null, {
+        familyId: auditEvent.familyId,
+        rotated: auditEvent.rotated,
+      });
     }
     return result;
   }

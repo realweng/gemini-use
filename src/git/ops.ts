@@ -17,13 +17,17 @@ const DEFAULT_LOCKFILE_EXCLUDES = [
   ":(exclude)*go.sum",
 ];
 
+const READONLY_GIT_FLAGS = ["-c", "core.fsmonitor=false"];
+
 async function runGit(
   cwd: string,
   args: string[],
-  timeout = 15_000
+  timeout = 15_000,
+  readOnly = false
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync("git", args, {
+    const finalArgs = readOnly ? [...READONLY_GIT_FLAGS, ...args] : args;
+    const { stdout, stderr } = await execFileAsync("git", finalArgs, {
       cwd,
       env: buildSafeEnv(),
       maxBuffer: 15 * 1024 * 1024,
@@ -34,6 +38,14 @@ async function runGit(
     const execErr = err as { stderr?: string; message?: string };
     throw new Error(execErr.stderr?.trim() || execErr.message || String(err));
   }
+}
+
+function runReadOnlyGit(
+  cwd: string,
+  args: string[],
+  timeout = 15_000
+): Promise<{ stdout: string; stderr: string }> {
+  return runGit(cwd, args, timeout, true);
 }
 
 function assertSafeGitArg(value: string, label: string): void {
@@ -121,7 +133,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
     }
     let resolvedSha: string;
     try {
-      const { stdout } = await runGit(repoRoot, [
+      const { stdout } = await runReadOnlyGit(repoRoot, [
         "rev-parse",
         "--verify",
         "--end-of-options",
@@ -159,7 +171,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
       resolvedSha,
       ...pathspecArgs,
     ];
-    const { stdout: showRaw } = await runGit(repoRoot, showArgs, 20_000);
+    const { stdout: showRaw } = await runReadOnlyGit(repoRoot, showArgs, 20_000);
     const commitCap = Math.min(options.maxOutputChars ?? 12_000, 12_000);
     const buf = new BoundedOutputBuffer(commitCap, options.headRatio ?? 0.2);
     buf.append(`Repository: ${repoRoot}\nCommit: ${resolvedSha}\n${showRaw.trim() || "(no output)"}`);
@@ -170,7 +182,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
   if (options.base) {
     assertSafeGitArg(options.base, "base");
     try {
-      await runGit(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`]);
+      await runReadOnlyGit(repoRoot, ["rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`]);
       verifiedBase = options.base.trim();
     } catch {
       throw new AppError("INVALID_INPUT", `Invalid Git revision for base: "${options.base}"`);
@@ -181,17 +193,17 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
   let hasHead = true;
   let branchLabel = "";
   try {
-    const { stdout } = await runGit(repoRoot, ["symbolic-ref", "--short", "HEAD"]);
+    const { stdout } = await runReadOnlyGit(repoRoot, ["symbolic-ref", "--short", "HEAD"]);
     branchLabel = stdout.trim();
     try {
-      await runGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+      await runReadOnlyGit(repoRoot, ["rev-parse", "--verify", "HEAD"]);
     } catch {
       hasHead = false;
       branchLabel = `${branchLabel} (unborn — no commits yet)`;
     }
   } catch {
     try {
-      const { stdout } = await runGit(repoRoot, ["rev-parse", "--short", "HEAD"]);
+      const { stdout } = await runReadOnlyGit(repoRoot, ["rev-parse", "--short", "HEAD"]);
       branchLabel = `HEAD (detached at ${stdout.trim()})`;
     } catch {
       hasHead = false;
@@ -200,7 +212,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
   }
 
   // Status (bounded to 200 lines)
-  const { stdout: statusRaw } = await runGit(repoRoot, ["status", "--short"]);
+  const { stdout: statusRaw } = await runReadOnlyGit(repoRoot, ["status", "--short"]);
   const statusLines = statusRaw.trim() ? statusRaw.trim().split(/\r?\n/) : [];
   const statusOut =
     statusLines.length === 0
@@ -215,7 +227,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
     if (!hasHead) {
       logOut = "(no commits yet)";
     } else {
-      const { stdout } = await runGit(repoRoot, ["log", "-n", String(logCount), "--oneline", "--"]);
+      const { stdout } = await runReadOnlyGit(repoRoot, ["log", "-n", String(logCount), "--oneline", "--"]);
       logOut = stdout.trim() || "(no commits yet)";
     }
   }
@@ -230,7 +242,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
     }
   }
 
-  const diffBaseArgs = ["diff"];
+  const diffBaseArgs = ["diff", "--no-ext-diff", "--no-textconv"];
   if (staged) {
     diffBaseArgs.push("--staged");
   } else if (verifiedBase) {
@@ -242,7 +254,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
     diffBaseArgs.push("--cached");
   }
 
-  const { stdout: statRaw } = await runGit(repoRoot, [...diffBaseArgs, "--stat", ...pathspecArgs]);
+  const { stdout: statRaw } = await runReadOnlyGit(repoRoot, [...diffBaseArgs, "--stat", ...pathspecArgs]);
   const statOut = statRaw.trim() || "(no diff)";
 
   const maxChars = options.maxOutputChars ?? 30_000;
@@ -266,7 +278,7 @@ export async function inspectGitRepo(options: GitInspectOptions): Promise<string
     return buf.render();
   }
 
-  const { stdout: patchRaw } = await runGit(repoRoot, [...diffBaseArgs, ...pathspecArgs], 20_000);
+  const { stdout: patchRaw } = await runReadOnlyGit(repoRoot, [...diffBaseArgs, ...pathspecArgs], 20_000);
   const patchText = patchRaw.trim() || "(no diff)";
 
   const remainingForDiff = Math.max(2_000, maxChars - headerText.length - 64);

@@ -99,7 +99,7 @@ export const ProcessesConfigSchema = z.object({
 
 export const MIN_PORT = 1024;
 export const MAX_PORT = 65535;
-export const SERVER_VERSION = "0.8.0";
+export const SERVER_VERSION = "0.9.0";
 
 export const TransportConfigSchema = z
   .object({
@@ -113,12 +113,26 @@ export const TransportConfigSchema = z
 
 export type TransportConfig = z.infer<typeof TransportConfigSchema>;
 
+export const ToolExposureModeSchema = z.enum(["flat", "grouped"]);
+export type ToolExposureMode = z.infer<typeof ToolExposureModeSchema>;
+
+export const PermissionsConfigSchema = z.object({
+  toolExposure: ToolExposureModeSchema.default("flat"),
+  allowActions: z.array(z.string().trim().min(1)).default(["*"]),
+  denyActions: z.array(z.string().trim().min(1)).default([]),
+  readOnlyMode: z.boolean().default(false),
+  auditLog: z.boolean().default(true),
+});
+
+export type PermissionsConfig = z.infer<typeof PermissionsConfigSchema>;
+
 export const GlobalConfigSchema = z.object({
   serverName: z.string().default("gemini-use"),
   serverVersion: z.string().default(SERVER_VERSION),
   runtime: RuntimeConfigSchema,
   security: SecurityConfigSchema,
   transport: TransportConfigSchema.default({}),
+  permissions: PermissionsConfigSchema.default({}),
   skills: SkillsConfigSchema.default({}),
   processes: ProcessesConfigSchema.default({}),
   workspaces: z.record(WorkspaceConfigSchema).default({}),
@@ -142,6 +156,12 @@ export const FORBIDDEN_REPO_KEYS = new Set([
   "allowAllPaths",
   "security",
   "transport",
+  "permissions",
+  "toolExposure",
+  "allowActions",
+  "denyActions",
+  "readOnlyMode",
+  "auditLog",
   "skills",
   "processes",
   "providers",

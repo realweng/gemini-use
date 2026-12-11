@@ -13,11 +13,16 @@ If you write code with Gemini App every day, you probably end up stitching toget
 ```mermaid
 flowchart LR
   Client["Gemini App / MCP Client"]
+  CLI["CLI / Admin IPC (remote / oauth / permissions)"]
   subgraph Transport["Transport Layer"]
     Stdio["Standalone Stdio (default)"]
     Bridge["Stdio Bridge (--bridge)"]
     Daemon["Streamable HTTP Daemon (--daemon)"]
     OAuth["Built-in OAuth 2.0 + Tailscale Funnel"]
+  end
+  subgraph Governance["Tool Exposure & Permission Layer (v0.9.0)"]
+    Exposure["ToolRegistry: flat (25 tools) | grouped (gemini_use_read + gemini_use_write)"]
+    Perm["PermissionEngine (allow/deny + readOnlyMode + tool-audit.jsonl)"]
   end
   subgraph Core["gemini-use Runtime Core"]
     Sec["PathGuard (realpath) & CommandGuard"]
@@ -34,9 +39,11 @@ flowchart LR
     DownMCP["Downstream MCPs (GitHub / DB / Browser)"]
   end
 
-  Client -->|Stdio| Stdio --> Sec
-  Client -->|Stdio| Bridge -->|Streamable HTTP| Daemon --> Sec
+  Client -->|Stdio| Stdio --> Exposure
+  Client -->|Stdio| Bridge -->|Streamable HTTP| Daemon --> Exposure
   Client -->|Remote HTTPS| OAuth --> Daemon
+  CLI -->|Admin IPC| Perm
+  Exposure --> Perm --> Sec
   Sec --> Tools --> FS
   Sec --> ProcSkill --> DevSrv
   Sec --> Git --> FS
@@ -80,8 +87,71 @@ sequenceDiagram
   end
 ```
 
+## Tool Exposure & Server-Side Permission Governance (`v0.9.0`)
+
+### Design Philosophy: Why Split 25 Tools into 2 CQRS Entries + `action` Routing?
+
+MCP `tools/list` is a flat list with no native parent-child permission inheritance. On macOS Gemini Desktop App (which lacks Windows' centralized **Manage permissions** page), users otherwise have to click **Always allow** up to 25 times across individual tools. Conversely, collapsing everything into a single mega-tool would destroy the read/write security boundary — allowing a file read would silently authorize `shell_exec` and `fs_edit`.
+
+`gemini-use` resolves this trade-off with **CQRS Dual-Entry Tool Exposure (`permissions.toolExposure: "grouped"`)** backed by a unified server-side **`PermissionEngine`**:
+
+- **2-Click Client Authorization with a Hard Read/Write Boundary**: Collapses all 25 built-in capabilities into two MCP entry tools — `gemini_use_read` (`readOnlyHint: true`) and `gemini_use_write` (`destructiveHint: true`) — routing internally via `{ action, params }`. You can grant **Always allow** to both in 2 clicks, or keep `gemini_use_read` on **Always allow** while leaving `gemini_use_write` on **Allow once**.
+- **Strict Schema Validation & 1-Turn Self-Correction**: In `grouped` mode, `params` is validated against each action's `.strict()` Zod schema before dispatch. Unknown or misspelled keys (e.g. `dryRun` instead of `dry_run`) fail fast with `INVALID_INPUT`, returning the action's `briefSignature` and a hint to call `gemini_use_read({ action: "describe", params: { action } })`.
+- **Dynamic Escalation & Side-Effect Guards**: Effective tier is evaluated *after* strict parsing. Mutating flags on read-tier tools — such as `agent_status({ cancel: true })` and `mcp_proxy_status({ refresh: true })` — escalate to `"write"` and are blocked under `gemini_use_read` or `readOnlyMode` (use dedicated `agent_cancel({ task_id })` under `gemini_use_write`). `process_inspect` also disables idle-TTL mutation and blocks `health_check` overrides under read-only contexts, while read-only Git calls enforce `-c core.fsmonitor=false --no-ext-diff --no-textconv`.
+- **Centralized Server-Side Policy, Emergency Kill-Switch & Redacted Audit**: Enforced identically in both `flat` and `grouped` modes:
+  1. Evaluation order: **Entry-tier guard → `readOnlyMode` kill-switch → `denyActions` (deny wins, linear-time ReDoS-safe glob) → `allowActions` (empty list fails closed)**. Downstream proxy calls match both `"mcp_proxy_call"` and `params.tool`.
+  2. Live `readOnlyMode` toggle (`gemini-use permissions readonly on|off`) updates all active OAuth/local sessions via Admin IPC without restarting the daemon and persists atomically to `<stateDir>/permissions-state.json` (`0600`, symlink-refused) so freezes survive restarts.
+  3. Redacted JSONL audit log (`<stateDir>/logs/tool-audit.jsonl`, `0600`, 5 MB auto-rotation, symlink-refused) records `{ ts, exposureMode, entryTool, action, tier, decision, reasonCode, durationMs, isError }` — never raw `params` or secrets.
+
+### `flat` vs. `grouped` Exposure Modes
+
+| Aspect | `flat` (Default) | `grouped` (Recommended on macOS) |
+| :--- | :--- | :--- |
+| **Exposed MCP Tools** | Up to 25 built-in tools + downstream `<serverId>__<toolName>` | At most 2 tools: `gemini_use_read` + `gemini_use_write` (omits a tier if 0 actions enabled) |
+| **macOS Approval Prompts** | Up to 25 per-tool prompts | **2 prompts** (read & write) |
+| **Downstream MCP Proxy** | Exposed both top-level and via `mcp_proxy_call` | Routed exclusively via `gemini_use_write(action: "mcp_proxy_call")` |
+| **Schema Discovery** | Full JSON Schema per tool in `tools/list` | Compact signatures in tool description + `gemini_use_read(action: "describe")` (redacts denied actions) |
+| **Server-Side Policy** | `PermissionEngine` + `readOnlyMode` + audit log | Identical `PermissionEngine` + `readOnlyMode` + audit log |
+
+```yaml
+# ~/.config/gemini-use/config.yaml
+permissions:
+  toolExposure: grouped   # "flat" (default) or "grouped"
+  allowActions: ["*"]     # empty [] fails closed
+  denyActions: []         # e.g. ["shell_*", "github__delete_*"] (deny wins)
+  readOnlyMode: false     # hard freeze on all write actions
+  auditLog: true          # writes redacted JSONL to <stateDir>/logs/tool-audit.jsonl
+```
+
+### How to Enable & Use `v0.9.0` (3 Steps)
+
+1. **Enable `grouped` mode** — add `permissions.toolExposure: grouped` to `~/.config/gemini-use/config.yaml` (or set `GEMINI_USE_TOOL_EXPOSURE=grouped`), then restart your daemon and verify:
+   ```bash
+   node ./dist/index.js service restart
+   node ./dist/index.js permissions status   # confirms online: true, toolExposure: "grouped"
+   ```
+2. **Approve only 2 tools in Gemini App** — start a new chat (or reconnect `Gemini Use`). On first read and first write, Gemini App prompts only twice (`gemini_use_read` and `gemini_use_write`). The LLM invokes all capabilities through `{ action, params }`:
+   ```json
+   // Read example (via gemini_use_read)
+   { "action": "repo_gather", "params": { "workdir": "/path/to/repo", "outline_only": true } }
+
+   // Schema lookup example (via gemini_use_read)
+   { "action": "describe", "params": { "action": "fs_batch_edit" } }
+
+   // Write example (via gemini_use_write)
+   { "action": "shell_batch", "params": { "cwd": "/path/to/repo", "commands": ["npm run build", "npm test"] } }
+   ```
+3. **Day-2 server-side governance** — freeze writes instantly across all active sessions without restarting the daemon, or inspect redacted audit trails:
+   ```bash
+   node ./dist/index.js permissions readonly on    # immediate kill-switch (persists across restarts)
+   node ./dist/index.js permissions readonly off   # resume writes
+   tail -n 20 ~/.gemini-use/state/logs/tool-audit.jsonl
+   ```
+   To permanently block specific actions (e.g. shell execution or destructive downstream proxy calls), add glob patterns under `permissions.denyActions` (such as `["shell_*", "github__delete_*"]`) and run `service restart`.
+
 ## How the Core Pieces Work
 
+- **Declarative Tool Registry & PermissionEngine (`src/tools/registry.ts`, `src/security/permission-engine.ts`)** defines all built-in actions once with typed `.strict()` Zod schemas, CQRS tiers, dynamic escalation rules, and `describe` introspection. `PermissionEngine` runs as a singleton on `RuntimeCore` so all OAuth and local HTTP sessions share live `readOnlyMode` state and synchronized 5 MB-rotating JSONL audit logging.
 - **PathGuard (`src/security/path-guard.ts`)** resolves every allowed workspace root with `fs.realpathSync` at startup. Existing files go through `fs.realpath`, and new files walk up to the nearest existing parent before validation, so symlinks pointing outside your allowed roots fail with `SYMLINK_ESCAPE`. Handles POSIX `/`, Windows drive roots (`C:\`), and case-insensitive filesystems (APFS and NTFS).
 - **Single-File & Two-Phase Batch Editing (`src/tools/fs.ts`, `src/tools/gather.ts`, `src/tools/fs-batch/`)** `fs_read` scans the first 8 KB for NUL bytes to reject binaries, returns full-file `sha256` up to `2 MB`, and streams larger files line-by-line (`sha256: null`). `fs_edit` uses callback replacers (`() => new_text`) so `$&` and `$$` never corrupt replacements, checks `expected_hash` for optimistic locking, and writes via a same-directory temp file plus `fs.rename` to keep permissions intact. For multi-file work, `repo_gather` and `fs_read_many` collect context in one call, and `fs_batch_edit` validates everything up front, takes an out-of-band Git checkpoint, applies writes atomically with LIFO rollback on failure, and can run `verify_cmds` right after.
 - **Cross-Platform Stateful Shell (`src/tools/shell.ts`, `src/runtime/process-group.ts`)**
@@ -95,35 +165,39 @@ sequenceDiagram
 - **Built-in OAuth 2.0 Remote Pairing (`src/transport/oauth-provider.ts`)** Pairing stays closed by default until you open a 5-minute window from your local terminal and confirm an 8-character passcode. Tokens are stored hash-only in `oauth.db` with PKCE S256: public clients (`none`) enforce single-use refresh token rotation and replay revocation, while confidential clients (`client_secret_*`) keep a stable refresh token bounded by client authentication, a 90-day family TTL cap, and explicit revocation so distributed backend workers never trigger false disconnects. Out of the box it allows Gemini Desktop's `oauth-redirect*.googleusercontent.com` callbacks (up to 10 `redirect_uris` per client) and sends `Referrer-Policy: same-origin` for Chromium and Edge.
 - **Downstream MCP Proxy (`src/mcp-proxy/`)** Declare external stdio or Streamable HTTP MCP servers under `mcpServers` in `config.yaml` to expose their tools as `<serverId>__<toolName>` with wildcard `allowTools`/`denyTools` filtering (deny wins) and unified audit logging.
 
-## Built-in Tools (25)
+## Built-in Actions & CQRS Mapping (25 Core + 2 Grouped Helpers)
 
-| Category | Tool | Purpose |
-| :--- | :--- | :--- |
-| **Files & Search** | `fs_read` | Read files with line numbers & `sha256` (rejects binaries, streams `>2MB`), or list dirs / bounded BFS trees (`depth` 1-4) |
-| | `fs_read_many` | Batch read up to 20 files or directories in `full` or `outline` symbol mode with dynamic output budgeting |
-| | `repo_gather` | One-popup repo discovery: Git status/branch, deduplicated nonce-framed repo instructions, `rg` search, and outline/full reads |
-| | `fs_edit` | Atomic search-and-replace, create, or overwrite with `expected_hash` & `dry_run` |
-| | `fs_batch_edit` | Two-phase atomic multi-file edit (`replace`/`patch`/`create`/`overwrite`/single-file `delete`/`rename`) with out-of-band Git checkpoint, same-volume LIFO rollback & inline `verify_cmds` |
-| | `fs_search` | Streaming `ripgrep` content or filename search with global result cap |
-| **Shell & Processes** | `shell_exec` | Cross-platform stateful shell per `session_id` with process-tree cleanup |
-| | `shell_batch` | Run up to 10 ordered shell commands under 1 confirmation (`stop_on_error: true`, shared `cwd`) |
-| | `process_inspect` | Read-only inspection of managed background processes (`list`, loopback `status` probe, disk-backed cursor `logs`) |
-| | `process_control` | Start, stop, or restart persistent background dev servers with 1h idle TTL, readiness probes & macOS keychain mode reporting |
-| **Local Skills** | `skill_inspect` | Read-only discovery and paginated reading of local `~/.agents` skills (skips `.disabled-*`, supports `@scope` & TOC) |
-| | `skill_run` | Shell-free `execFile` runner for `<skillDir>/scripts/*` with `realpath` containment & env sanitization |
-| **Git Safety** | `git_diff` | Concise `git status`, `diff --stat`, and bounded unified diff (blocks `-` base flag injection and external diff/textconv) |
-| | `git_inspect` | Single read-only Git snapshot (branch, status, recent log, diff stat, lockfile-filtered diff, or single `commit` `git show`) |
-| | `git_stage_and_commit` | Structured local branch creation, staging, and commit in 1 call (no push or reset) |
-| | `git_checkpoint` | Snapshot tracked + untracked files via temporary index without touching your stash stack |
-| | `git_rollback` | Roll back to a checkpoint while keeping ignored files like `.env` |
-| | `git_worktree_list` | List active Git worktrees for a repository |
-| | `git_worktree_apply` | Auto-commit dirty worktree changes and merge into the main repository |
-| | `git_worktree_cleanup` | Remove an isolated worktree and delete its branch |
-| **Agents** | `agent_run` | Delegate tasks to any CLI / HTTP / ACP provider (`checkpoint` or `worktree`) |
-| | `agent_status` | Query persisted task status, incremental JSONL logs (`offset_line`), or cancel |
-| | `agent_list_providers` | List registered providers and run health checks (`check_health: true`) |
-| **MCP Proxy** | `mcp_proxy_status` | Inspect or refresh (`refresh: true`) connected downstream MCP servers |
-| | `mcp_proxy_call` | Call any downstream MCP tool by `<serverId>__<toolName>` |
+In `flat` mode, the 25 core actions below are registered as individual MCP tools. In `grouped` mode, they are routed through `gemini_use_read` (**12 read actions + `describe`**) and `gemini_use_write` (**14 write actions, including `agent_cancel`**).
+
+| Category | Action | CQRS Entry (`grouped`) | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Files & Search** | `fs_read` | `gemini_use_read` | Read files with line numbers & `sha256` (rejects binaries, streams `>2MB`), or list dirs / bounded BFS trees (`depth` 1-4) |
+| | `fs_read_many` | `gemini_use_read` | Batch read up to 20 files or directories in `full` or `outline` symbol mode with dynamic output budgeting |
+| | `repo_gather` | `gemini_use_read` | One-popup repo discovery: Git status/branch, deduplicated nonce-framed repo instructions, `rg` search, and outline/full reads |
+| | `fs_search` | `gemini_use_read` | Streaming `ripgrep` content or filename search with global result cap |
+| | `fs_edit` | `gemini_use_write` | Atomic search-and-replace, create, or overwrite with `expected_hash` & `dry_run` |
+| | `fs_batch_edit` | `gemini_use_write` | Two-phase atomic multi-file edit (`replace`/`patch`/`create`/`overwrite`/single-file `delete`/`rename`) with out-of-band Git checkpoint, same-volume LIFO rollback & inline `verify_cmds` |
+| **Shell & Processes** | `process_inspect` | `gemini_use_read` | Read-only inspection of managed background processes (`list`, loopback `status` probe, disk-backed cursor `logs`) |
+| | `shell_exec` | `gemini_use_write` | Cross-platform stateful shell per `session_id` with process-tree cleanup |
+| | `shell_batch` | `gemini_use_write` | Run up to 10 ordered shell commands under 1 confirmation (`stop_on_error: true`, shared `cwd`) |
+| | `process_control` | `gemini_use_write` | Start, stop, or restart persistent background dev servers with 1h idle TTL, readiness probes & macOS keychain mode reporting |
+| **Local Skills** | `skill_inspect` | `gemini_use_read` | Read-only discovery and paginated reading of local `~/.agents` skills (skips `.disabled-*`, supports `@scope` & TOC) |
+| | `skill_run` | `gemini_use_write` | Shell-free `execFile` runner for `<skillDir>/scripts/*` with `realpath` containment & env sanitization |
+| **Git Safety** | `git_diff` | `gemini_use_read` | Concise `git status`, `diff --stat`, and bounded unified diff (blocks `-` base flag injection, disables external diff/textconv & fsmonitor) |
+| | `git_inspect` | `gemini_use_read` | Single read-only Git snapshot (branch, status, recent log, diff stat, lockfile-filtered diff, or single `commit` `git show`) |
+| | `git_worktree_list` | `gemini_use_read` | List active Git worktrees for a repository |
+| | `git_stage_and_commit` | `gemini_use_write` | Structured local branch creation, staging, and commit in 1 call (no push or reset) |
+| | `git_checkpoint` | `gemini_use_write` | Snapshot tracked + untracked files via temporary index without touching your stash stack |
+| | `git_rollback` | `gemini_use_write` | Roll back to a checkpoint while keeping ignored files like `.env` |
+| | `git_worktree_apply` | `gemini_use_write` | Auto-commit dirty worktree changes and merge into the main repository |
+| | `git_worktree_cleanup` | `gemini_use_write` | Remove an isolated worktree and delete its branch |
+| **Agents** | `agent_status` | `gemini_use_read` | Query persisted task status and incremental JSONL logs (`offset_line`); `cancel: true` escalates to write and is rejected under `gemini_use_read` |
+| | `agent_list_providers` | `gemini_use_read` | List registered providers and run health checks (`check_health: true`) |
+| | `agent_run` | `gemini_use_write` | Delegate tasks to any CLI / HTTP / ACP provider (`checkpoint` or `worktree`) with MCP progress streaming |
+| | `agent_cancel` *(grouped)* | `gemini_use_write` | Dedicated write-tier action to cancel a running background agent task by `task_id` |
+| **MCP Proxy** | `mcp_proxy_status` | `gemini_use_read` | Inspect connected downstream MCP servers; `refresh: true` escalates to write and is rejected under `gemini_use_read` |
+| | `mcp_proxy_call` | `gemini_use_write` | Call any downstream MCP tool by `<serverId>__<toolName>` (policy-checked against both `mcp_proxy_call` and target tool) |
+| **Meta** | `describe` *(grouped)* | `gemini_use_read` | Return compact action index or full parameter schema for an allowed action (redacts denied actions) |
 
 ## Installation & Configuration
 
@@ -159,7 +233,7 @@ Copy-Item config.example.yaml "$env:USERPROFILE\.config\gemini-use\config.yaml"
 
 Settings load in this order, from lowest to highest priority: built-in defaults, `~/.config/gemini-use/config.yaml`, repo-level `.gemini-use.yaml` (safe fields only), and `GEMINI_USE_*` environment variables.
 
-> Repo-level `.gemini-use.yaml` only allows `defaultProvider`, `defaultIsolation`, and `maxOutputChars`. Security and execution keys (`allowedRoots`, `allowAllPaths`, `security`, `skills`, `processes`, `providers`, `mcpServers`, `stateDir`, `runtime`) are ignored so opening an untrusted repo cannot grant itself extra permissions.
+> Repo-level `.gemini-use.yaml` only allows `defaultProvider`, `defaultIsolation`, and `maxOutputChars`. Security, permission, and execution keys (`allowedRoots`, `allowAllPaths`, `security`, `transport`, `permissions`, `toolExposure`, `allowActions`, `denyActions`, `readOnlyMode`, `auditLog`, `skills`, `processes`, `providers`, `mcpServers`, `stateDir`, `runtime`) are ignored so opening an untrusted repo cannot grant itself extra permissions.
 
 ### Step 3. Connect to Gemini App (Unified Recommended Setup: macOS / Windows / Linux)
 
@@ -292,7 +366,9 @@ In a new Gemini Desktop chat, send:
 > **Tool approval & "Always Allow" in Gemini App (Windows vs macOS)**: The first time Gemini App invokes an MCP tool (such as `shell_exec` or `fs_edit`), it shows a client-side confirmation card:
 > - **Windows Gemini App**: Supports both per-tool confirmation cards and a centralized permissions page — click **View permissions** on the card, or go to **Customize → Connected Apps → `Gemini Use` → `...` → Manage permissions** to toggle frequently used tools to **Always allow** in one place.
 > - **macOS Gemini App**: Does not have a centralized Manage permissions page; instead, each tool prompts on first invocation with **Allow once / Always allow / Deny** (available on Remote HTTPS + OAuth 2.0 connections). Click **Always allow** once per tool and it won't ask again in future chats.
-> - **Safety tip**: If you enable `allowAllPaths: true` together with **Always allow** on `shell_exec` / `fs_edit`, ask Gemini to run `git_checkpoint` before large refactors so you can always revert cleanly with `git_rollback`.
+> - **2-Click Grouped Mode for macOS (`v0.9.0+`)**: To avoid approving 25 tools one by one, set `permissions.toolExposure: grouped` in `~/.config/gemini-use/config.yaml` (or `GEMINI_USE_TOOL_EXPOSURE=grouped`) and restart the daemon. `gemini-use` will expose only **2** CQRS entry tools — `gemini_use_read` and `gemini_use_write` — while enforcing `allowActions`, `denyActions`, `readOnlyMode`, and redacted audit logging (`<stateDir>/logs/tool-audit.jsonl`) server-side.
+> - **Emergency Kill-Switch & CLI**: Run `gemini-use permissions status` or `gemini-use permissions readonly on|off` to inspect policy or immediately freeze all writes across active sessions without restarting the daemon.
+> - **Safety tip**: If you enable `allowAllPaths: true` together with **Always allow** on `shell_exec` / `fs_edit` (or `gemini_use_write`), ask Gemini to run `git_checkpoint` before large refactors so you can always revert cleanly with `git_rollback`.
 
 Day-2 management commands:
 ```powershell
@@ -306,7 +382,9 @@ Day-2 management commands:
 & $NODE22 .\dist\index.js service install    # Install background auto-start service (--oauth / --local / --port / --public-url)
 & $NODE22 .\dist\index.js service status     # Check Windows Scheduled Task / macOS LaunchAgent / Linux systemd --user
 & $NODE22 .\dist\index.js service restart    # Restart background daemon
-& $NODE22 .\dist\index.js service uninstall  # Remove background auto-start service (blocked if Funnel active unless --force)
+& $NODE22 .\dist\index.js service uninstall      # Remove background auto-start service (blocked if Funnel active unless --force)
+& $NODE22 .\dist\index.js permissions status     # Inspect live/offline toolExposure, allow/deny rules, readOnlyMode & audit log path
+& $NODE22 .\dist\index.js permissions readonly on|off  # Live freeze/unfreeze all writes across active sessions (persisted across restarts)
 ```
 
 #### C. Linux & WSL2 (Windows Gemini Desktop -> WSL2 Dev Environment)
@@ -343,6 +421,8 @@ This repo ships a ready-to-use Agent Skill at [`skills/gemini-use-routing/SKILL.
 ## Environment Variables
 
 - `GEMINI_USE_CONFIG` Global `config.yaml` path override
+- `GEMINI_USE_TOOL_EXPOSURE` Override tool exposure mode: `flat` (default) or `grouped`
+- `GEMINI_USE_READ_ONLY` Set to `true` or `1` to enforce `readOnlyMode` (monotonically hardening — `false`/`0` never weakens `config.yaml`)
 - `GEMINI_USE_ROOTS` Allowed workspace roots (`:` separated on macOS/Linux, `;` separated on Windows)
 - `GEMINI_USE_ALLOW_ALL` Set to `true` or `1` to bypass workspace root restrictions
 - `GEMINI_USE_SKILL_ROOTS` Override local skill search roots (path-delimiter separated; set to `""` to disable local skills)

@@ -29,6 +29,7 @@ export type ErrorCode =
   | "SKILL_NOT_FOUND"
   | "SKILL_PATH_ESCAPE"
   | "UNSUPPORTED_PLATFORM_SCRIPT"
+  | "PERMISSION_DENIED"
   | "INTERNAL_ERROR";
 
 export class AppError extends Error {

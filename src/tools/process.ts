@@ -25,9 +25,15 @@ export interface ProcessControlInput {
   ready_timeout_ms?: number;
 }
 
+export interface ProcessInspectOptions {
+  refreshIdleTtl?: boolean;
+  allowHealthOverride?: boolean;
+}
+
 export async function handleProcessInspect(
   ctx: ProcessToolsContext,
-  input: ProcessInspectInput
+  input: ProcessInspectInput,
+  options: ProcessInspectOptions = {}
 ): Promise<string> {
   if (input.action === "list") {
     return JSON.stringify(ctx.processRegistry.list(), null, 2);
@@ -38,17 +44,26 @@ export async function handleProcessInspect(
   }
 
   if (input.action === "status") {
+    if (options.allowHealthOverride === false && input.health_check !== undefined) {
+      throw new AppError(
+        "PERMISSION_DENIED",
+        "health_check override is not permitted under read-only inspection."
+      );
+    }
     const res = await ctx.processRegistry.status(input.id, input.health_check);
     return JSON.stringify(res, null, 2);
   }
 
-  const res = await ctx.processRegistry.readLogs({
-    id: input.id,
-    cursor: input.cursor,
-    tail_lines: input.tail_lines,
-    max_chars: input.max_chars,
-    raw: input.raw,
-  });
+  const res = await ctx.processRegistry.readLogs(
+    {
+      id: input.id,
+      cursor: input.cursor,
+      tail_lines: input.tail_lines,
+      max_chars: input.max_chars,
+      raw: input.raw,
+    },
+    options.refreshIdleTtl ?? true
+  );
   return JSON.stringify(res, null, 2);
 }
 

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { AppError } from "../errors.js";
@@ -64,13 +65,47 @@ export function sanitizeSkillEnv(baseEnv: NodeJS.ProcessEnv = process.env): Node
   return clean;
 }
 
+const ALLOWED_SHEBANG_FLAGS: Record<string, ReadonlySet<string>> = {
+  sh: new Set(["-e", "-u", "-x"]),
+  bash: new Set(["-e", "-u", "-x"]),
+  zsh: new Set(["-e", "-u", "-x"]),
+  python: new Set(["-u", "-B", "-s", "-E", "-I"]),
+  python3: new Set(["-u", "-B", "-s", "-E", "-I"]),
+  node: new Set(["--no-warnings", "--experimental-strip-types"]),
+  ruby: new Set(),
+  perl: new Set(),
+  pwsh: new Set(),
+  tsx: new Set(),
+  bun: new Set(),
+  deno: new Set(),
+};
+const TRUSTED_SHEBANG_DIRS = new Set([
+  "/bin",
+  "/usr/bin",
+  "/usr/local/bin",
+  "/opt/homebrew/bin",
+]);
+const SAFE_BARE_INTERPRETER_RE = /^[a-zA-Z0-9._+-]+$/;
+const SHEBANG_READ_MAX_BYTES = 512;
+
 async function readShebang(filePath: string): Promise<string | null> {
   try {
-    const fh = await fsp.open(filePath, "r");
+    const openFlags =
+      process.platform === "win32"
+        ? fs.constants.O_RDONLY
+        : fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+    const fh = await fsp.open(filePath, openFlags);
     try {
-      const buf = Buffer.alloc(128);
-      const { bytesRead } = await fh.read(buf, 0, 128, 0);
-      const head = buf.subarray(0, bytesRead).toString("utf8");
+      const st = await fh.stat();
+      if (!st.isFile()) return null;
+      const buf = Buffer.alloc(SHEBANG_READ_MAX_BYTES);
+      const { bytesRead } = await fh.read(buf, 0, SHEBANG_READ_MAX_BYTES, 0);
+      const slice = buf.subarray(0, bytesRead);
+      // Reject truncated shebang lines (>512 bytes with no newline)
+      if (bytesRead === SHEBANG_READ_MAX_BYTES && !slice.includes(0x0a)) {
+        return null;
+      }
+      const head = slice.toString("utf8");
       const firstLine = head.split(/\r?\n/, 1)[0] ?? "";
       return firstLine.startsWith("#!") ? firstLine.trim() : null;
     } finally {
@@ -79,6 +114,125 @@ async function readShebang(filePath: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+export function parseShebangCommand(
+  shebang: string
+): { command: string; args: string[] } | null {
+  if (
+    !shebang.startsWith("#!") ||
+    shebang.includes("\0") ||
+    shebang.includes("\n") ||
+    shebang.includes("\r")
+  ) {
+    return null;
+  }
+
+  const body = shebang.slice(2).trim();
+  if (!body) return null;
+
+  const tokens = body.split(/\s+/);
+  const rawCmd = tokens[0];
+  if (!rawCmd || !rawCmd.startsWith("/") || rawCmd.split("/").includes("..")) {
+    return null;
+  }
+
+  const command = path.posix.normalize(rawCmd);
+  const rest = tokens.slice(1);
+
+  if (command === "/usr/bin/env" || command === "/bin/env") {
+    if (rest.length === 0) return null;
+
+    // Parse `#!/usr/bin/env [-S] <interp> [allowlisted-flag]` in TS without forwarding `-S`
+    // (forwarding `-S` would let env re-parse `\_` spaces and `$VAR` expansions).
+    let envSplitMode = false;
+    let targetTokens = rest;
+    if (rest[0] === "-S") {
+      envSplitMode = true;
+      targetTokens = rest.slice(1);
+    }
+
+    if (targetTokens.length === 0 || targetTokens.length > 2) return null;
+    const interp = targetTokens[0]!;
+    const allowedFlags = ALLOWED_SHEBANG_FLAGS[interp];
+    if (
+      !allowedFlags ||
+      interp.startsWith("-") ||
+      interp.includes("=") ||
+      !SAFE_BARE_INTERPRETER_RE.test(interp)
+    ) {
+      return null;
+    }
+
+    const extraFlag = targetTokens[1];
+    if (extraFlag !== undefined) {
+      if (!envSplitMode || !allowedFlags.has(extraFlag)) {
+        return null;
+      }
+      return { command, args: ["--", interp, extraFlag] };
+    }
+
+    return { command, args: ["--", interp] };
+  }
+
+  const dirName = path.posix.dirname(command);
+  const baseName = path.posix.basename(command);
+  const allowedFlags = ALLOWED_SHEBANG_FLAGS[baseName];
+  if (!TRUSTED_SHEBANG_DIRS.has(dirName) || !allowedFlags) {
+    return null;
+  }
+
+  // POSIX execve passes at most 1 optional argument to direct shebang interpreters
+  if (rest.length > 1) return null;
+  const flag = rest[0];
+  if (flag !== undefined) {
+    if (!allowedFlags.has(flag)) {
+      return null;
+    }
+    return { command, args: [flag] };
+  }
+
+  return { command, args: [] };
+}
+
+async function resolveSkillSpawnTarget(
+  realScript: string,
+  shebang: string | null,
+  args: string[]
+): Promise<{ command: string; spawnArgs: string[] }> {
+  if (process.platform === "win32" || !shebang) {
+    return { command: realScript, spawnArgs: args };
+  }
+
+  try {
+    await fsp.access(realScript, fs.constants.X_OK);
+    return { command: realScript, spawnArgs: args };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EACCES") {
+      return { command: realScript, spawnArgs: args };
+    }
+  }
+
+  // Only fall back when permission bits genuinely lack +x (avoid bypassing noexec mounts)
+  try {
+    const st = await fsp.stat(realScript);
+    if (!st.isFile() || (st.mode & 0o111) !== 0) {
+      return { command: realScript, spawnArgs: args };
+    }
+  } catch {
+    return { command: realScript, spawnArgs: args };
+  }
+
+  const parsed = parseShebangCommand(shebang);
+  if (!parsed) {
+    return { command: realScript, spawnArgs: args };
+  }
+
+  return {
+    command: parsed.command,
+    spawnArgs: [...parsed.args, realScript, ...args],
+  };
 }
 
 export async function handleSkillInspect(
@@ -130,6 +284,11 @@ export async function handleSkillRun(
   }
 
   const env = sanitizeSkillEnv(process.env);
+  const { command: spawnCmd, spawnArgs } = await resolveSkillSpawnTarget(
+    realScript,
+    shebang,
+    args
+  );
   const startedAt = Date.now();
   const stdoutBuf = new BoundedOutputBuffer(SKILL_RUN_OUTPUT_CAP, ctx.headRatio);
   const stderrBuf = new BoundedOutputBuffer(SKILL_RUN_OUTPUT_CAP, ctx.headRatio);
@@ -140,7 +299,7 @@ export async function handleSkillRun(
     timedOut: boolean;
     spawnError?: NodeJS.ErrnoException;
   }>((resolve) => {
-    const child = spawnInProcessGroup(realScript, args, {
+    const child = spawnInProcessGroup(spawnCmd, spawnArgs, {
       cwd,
       env,
       shell: false,

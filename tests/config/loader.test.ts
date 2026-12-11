@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadGlobalConfig, loadRepoConfig } from "../../src/config/loader.js";
+import { createOutputParser } from "../../src/providers/parsers/ndjson.js";
 
 const tmpDirs: string[] = [];
 
@@ -113,5 +114,23 @@ describe("config loader", () => {
     const repoCfg = loadRepoConfig(repo, {});
     expect((repoCfg as Record<string, unknown>).skills).toBeUndefined();
     expect((repoCfg as Record<string, unknown>).processes).toBeUndefined();
+  });
+
+  it("configures kimi default provider for stream-json and extracts kimi sessionId from stderr", () => {
+    const dir = makeTmpDir();
+    const cfg = loadGlobalConfig({ configPath: path.join(dir, "missing.yaml"), cwd: dir, env: {} });
+    expect(cfg.providers.kimi.args).toEqual(["-p", "{{prompt}}", "--output-format", "stream-json"]);
+    expect(cfg.providers.kimi.parser).toBe("ndjson-generic");
+    expect(cfg.providers.kimi.capabilities?.structuredEvents).toBe(true);
+
+    const parser = createOutputParser("ndjson-generic");
+    const events = parser.parseLine(
+      "stderr",
+      "\u001b[90mTo resume this session: kimi -r session_8788d969-5349-4fe0-a0f0-b4be68b4f8ac\u001b[0m"
+    );
+    expect(events[0]).toMatchObject({
+      type: "started",
+      sessionId: "session_8788d969-5349-4fe0-a0f0-b4be68b4f8ac",
+    });
   });
 });

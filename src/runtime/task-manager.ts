@@ -12,9 +12,12 @@ import { TaskStore, type TaskRecord } from "./task-store.js";
 interface ActiveTaskState {
   handle: RunningHandle;
   logStream: TaskLogStream<NormalizedAgentEvent>;
-  cancelled: boolean;
-  timedOut: boolean;
+  terminalReason: "cancelled" | "timed_out" | null;
+  finalized: boolean;
+  timeoutTimer?: NodeJS.Timeout;
 }
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface RunAgentOptions {
   providerId: string;
@@ -73,12 +76,24 @@ export class TaskManager {
       clearInterval(this.purgeTimer);
       this.purgeTimer = null;
     }
-    for (const [taskId, state] of this.active.entries()) {
-      state.cancelled = true;
-      await state.handle.cancel().catch(() => {});
-      await state.logStream.close().catch(() => {});
-      this.store.update(taskId, { status: "cancelled", finished_at: Date.now() });
-    }
+    const snapshot = [...this.active.entries()];
+    await Promise.allSettled(
+      snapshot.map(async ([taskId, state]) => {
+        if (state.timeoutTimer) {
+          clearTimeout(state.timeoutTimer);
+          state.timeoutTimer = undefined;
+        }
+        if (state.terminalReason === null) {
+          state.terminalReason = "cancelled";
+        }
+        await state.handle.cancel().catch(() => {});
+        if (!state.finalized) {
+          state.finalized = true;
+          this.store.update(taskId, { status: state.terminalReason, finished_at: Date.now() });
+        }
+        await state.logStream.close().catch(() => {});
+      })
+    );
     this.active.clear();
     this.store.close();
   }
@@ -199,39 +214,91 @@ export class TaskManager {
     const activeState: ActiveTaskState = {
       handle,
       logStream,
-      cancelled: false,
-      timedOut: false,
+      terminalReason: null,
+      finalized: false,
     };
     this.active.set(taskId, activeState);
 
-    const completion = handle.done.then(async (res) => {
-      const finalStatus = activeState.cancelled
-        ? "cancelled"
-        : activeState.timedOut
-          ? "timed_out"
-          : res.exitCode === 0
-            ? "completed"
-            : "failed";
-
-      emit({
-        type: "completed",
-        ts: Date.now(),
-        exitCode: res.exitCode ?? -1,
-        summary: res.summary,
-      });
-
-      this.store.update(taskId, {
-        status: finalStatus,
-        exit_code: res.exitCode ?? null,
-        session_id: res.sessionId ?? undefined,
-        finished_at: Date.now(),
-      });
-
-      this.active.delete(taskId);
-      await logStream.close();
-    });
-
     const runAsync = options.async ?? true;
+    const rawHardTimeout = options.timeoutMs ?? manifest.timeoutMs;
+    if (
+      runAsync &&
+      typeof rawHardTimeout === "number" &&
+      Number.isFinite(rawHardTimeout) &&
+      rawHardTimeout > 0
+    ) {
+      const hardTimeoutMs = Math.max(1, Math.min(Math.floor(rawHardTimeout), MAX_TIMEOUT_MS));
+      activeState.timeoutTimer = setTimeout(() => {
+        if (activeState.terminalReason !== null || activeState.finalized || !this.active.has(taskId)) {
+          return;
+        }
+        activeState.terminalReason = "timed_out";
+        emit({
+          type: "failed",
+          ts: Date.now(),
+          code: "TIMEOUT",
+          message: `Task ${taskId} timed out after ${hardTimeoutMs}ms.`,
+        });
+        void activeState.handle.cancel().catch(() => {});
+      }, hardTimeoutMs);
+      activeState.timeoutTimer.unref();
+    }
+
+    const completion = handle.done
+      .then(async (res) => {
+        if (activeState.finalized) return;
+        activeState.finalized = true;
+
+        const finalStatus =
+          activeState.terminalReason === "cancelled"
+            ? "cancelled"
+            : activeState.terminalReason === "timed_out"
+              ? "timed_out"
+              : res.exitCode === 0
+                ? "completed"
+                : "failed";
+
+        if (activeState.terminalReason !== "timed_out") {
+          emit({
+            type: "completed",
+            ts: Date.now(),
+            exitCode: res.exitCode ?? -1,
+            summary: res.summary,
+          });
+        }
+
+        this.store.update(taskId, {
+          status: finalStatus,
+          exit_code: res.exitCode ?? null,
+          session_id: res.sessionId ?? undefined,
+          finished_at: Date.now(),
+        });
+      })
+      .catch((err) => {
+        if (activeState.finalized) return;
+        activeState.finalized = true;
+        const message = err instanceof Error ? err.message : String(err);
+        emit({
+          type: "failed",
+          ts: Date.now(),
+          code: "INTERNAL_ERROR",
+          message,
+        });
+        this.store.update(taskId, {
+          status: activeState.terminalReason ?? "failed",
+          exit_code: -1,
+          finished_at: Date.now(),
+        });
+      })
+      .finally(async () => {
+        if (activeState.timeoutTimer) {
+          clearTimeout(activeState.timeoutTimer);
+          activeState.timeoutTimer = undefined;
+        }
+        this.active.delete(taskId);
+        await logStream.close().catch(() => {});
+      });
+
     if (runAsync) {
       const lines = [
         `Started async agent task.`,
@@ -289,9 +356,21 @@ export class TaskManager {
 
     const activeState = this.active.get(options.taskId);
     if (options.cancel && activeState && record.status === "running") {
-      activeState.cancelled = true;
-      await activeState.handle.cancel();
-      this.store.update(options.taskId, { status: "cancelled", finished_at: Date.now() });
+      if (activeState.timeoutTimer) {
+        clearTimeout(activeState.timeoutTimer);
+        activeState.timeoutTimer = undefined;
+      }
+      if (activeState.terminalReason === null) {
+        activeState.terminalReason = "cancelled";
+      }
+      await activeState.handle.cancel().catch(() => {});
+      if (!activeState.finalized) {
+        activeState.finalized = true;
+        this.store.update(options.taskId, {
+          status: activeState.terminalReason,
+          finished_at: Date.now(),
+        });
+      }
     }
 
     const latest = this.store.get(options.taskId) ?? record;

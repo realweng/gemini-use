@@ -4,7 +4,9 @@ import { createGeminiUseServer } from "../../src/server.js";
 
 describe("MCP Server tool registration & schema budget (v0.7.0)", () => {
   it("registers all 25 built-in tools with CQRS annotations and flat schema budgets", () => {
-    const cfg = loadGlobalConfig({ env: { GEMINI_USE_SKILL_ROOTS: "" } });
+    const cfg = loadGlobalConfig({
+      env: { GEMINI_USE_SKILL_ROOTS: "", GEMINI_USE_TOOL_EXPOSURE: "flat" },
+    });
     const { server, taskManager } = createGeminiUseServer(cfg);
     try {
       const registered = (server as unknown as { _registeredTools: Record<string, unknown> })

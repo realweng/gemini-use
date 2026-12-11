@@ -7,10 +7,12 @@ import { resolveGitTopLevel } from "./checkpoint.js";
 
 const execFileAsync = promisify(execFile);
 
+const READONLY_GIT_FLAGS = ["-c", "core.fsmonitor=false"];
+
 export async function getGitShortStatus(workdir: string): Promise<string | null> {
   try {
     const repoRoot = await resolveGitTopLevel(workdir);
-    const { stdout } = await execFileAsync("git", ["status", "--short"], {
+    const { stdout } = await execFileAsync("git", [...READONLY_GIT_FLAGS, "status", "--short"], {
       cwd: repoRoot,
       env: buildSafeEnv(),
       timeout: 5_000,
@@ -33,7 +35,7 @@ export async function getGitDiff(options: GitDiffOptions): Promise<string> {
   const repoRoot = await resolveGitTopLevel(options.workdir);
   const env = buildSafeEnv();
 
-  const { stdout: statusOut } = await execFileAsync("git", ["status", "--short"], {
+  const { stdout: statusOut } = await execFileAsync("git", [...READONLY_GIT_FLAGS, "status", "--short"], {
     cwd: repoRoot,
     env,
     timeout: 10_000,
@@ -46,7 +48,7 @@ export async function getGitDiff(options: GitDiffOptions): Promise<string> {
     );
   }
 
-  const diffArgs = ["diff", "--no-ext-diff", "--no-textconv"];
+  const diffArgs = [...READONLY_GIT_FLAGS, "diff", "--no-ext-diff", "--no-textconv"];
   if (options.staged) diffArgs.push("--staged");
   if (options.base) diffArgs.push(options.base);
 

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { PermissionEngine } from "../security/permission-engine.js";
 import { hardenPermissions, safeEqual, sha256Hex } from "./oauth-crypto.js";
 import type { OAuthProvider } from "./oauth-provider.js";
 
@@ -66,7 +67,8 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 
 export async function startAdminIpcServer(params: {
   stateDir: string;
-  oauth: OAuthProvider;
+  oauth?: OAuthProvider;
+  permissionEngine?: PermissionEngine;
   getActiveSessionCount: () => number;
 }): Promise<AdminIpcServerHandle> {
   const paths = resolveAdminIpcPaths(params.stateDir);
@@ -95,8 +97,18 @@ export async function startAdminIpcServer(params: {
       const p = urlObj.pathname;
 
       if (p === "/status" && req.method === "GET") {
+        if (!params.oauth) {
+          sendJson(res, 200, {
+            ok: true,
+            oauthEnabled: false,
+            activeSessions: params.getActiveSessionCount(),
+            ...(params.permissionEngine ? { permissions: params.permissionEngine.getSnapshot() } : {}),
+          });
+          return;
+        }
         sendJson(res, 200, {
           ok: true,
+          oauthEnabled: true,
           publicUrl: params.oauth.publicUrl,
           mcpUrl: params.oauth.mcpResourceUrl,
           activeSessions: params.getActiveSessionCount(),
@@ -108,11 +120,40 @@ export async function startAdminIpcServer(params: {
             revokedAt: c.revokedAt,
             activeFamilies: c.activeFamilies,
           })),
+          ...(params.permissionEngine ? { permissions: params.permissionEngine.getSnapshot() } : {}),
         });
         return;
       }
 
+      if (p === "/permissions" && req.method === "GET") {
+        if (!params.permissionEngine) {
+          sendJson(res, 404, { error: "Permission engine is not configured" });
+          return;
+        }
+        sendJson(res, 200, params.permissionEngine.getSnapshot());
+        return;
+      }
+
+      if (p === "/permissions/readonly" && req.method === "POST") {
+        if (!params.permissionEngine) {
+          sendJson(res, 404, { error: "Permission engine is not configured" });
+          return;
+        }
+        const body = await readJson(req);
+        if (typeof body.enabled !== "boolean") {
+          sendJson(res, 400, { error: "enabled (boolean) is required" });
+          return;
+        }
+        const snapshot = params.permissionEngine.setReadOnlyOverride(body.enabled);
+        sendJson(res, 200, { ok: true, ...snapshot });
+        return;
+      }
+
       if (p === "/pair/open" && req.method === "POST") {
+        if (!params.oauth) {
+          sendJson(res, 404, { error: "OAuth is not enabled on this daemon" });
+          return;
+        }
         const body = await readJson(req);
         const ttlSec = typeof body.ttlSec === "number" ? body.ttlSec : undefined;
         const opened = params.oauth.openPairingWindow(ttlSec);
@@ -121,12 +162,20 @@ export async function startAdminIpcServer(params: {
       }
 
       if (p === "/pair/close" && req.method === "POST") {
+        if (!params.oauth) {
+          sendJson(res, 404, { error: "OAuth is not enabled on this daemon" });
+          return;
+        }
         params.oauth.closePairingWindow();
         sendJson(res, 200, { ok: true });
         return;
       }
 
       if (p === "/revoke" && req.method === "POST") {
+        if (!params.oauth) {
+          sendJson(res, 404, { error: "OAuth is not enabled on this daemon" });
+          return;
+        }
         const body = await readJson(req);
         const clientId = typeof body.clientId === "string" ? body.clientId : "";
         if (!clientId) {
@@ -139,6 +188,10 @@ export async function startAdminIpcServer(params: {
       }
 
       if (p === "/revoke-all" && req.method === "POST") {
+        if (!params.oauth) {
+          sendJson(res, 404, { error: "OAuth is not enabled on this daemon" });
+          return;
+        }
         const body = await readJson(req);
         const keepClients = body.keepClients === true;
         const result = params.oauth.revokeAll(keepClients);
@@ -192,7 +245,7 @@ export async function callAdminIpc<T = Record<string, unknown>>(
   const paths = resolveAdminIpcPaths(stateDir);
   if (!fs.existsSync(paths.secretPath)) {
     throw new Error(
-      `Admin IPC secret not found at ${paths.secretPath}. Is the gemini-use OAuth daemon running?`
+      `Admin IPC secret not found at ${paths.secretPath}. Is the gemini-use daemon running?`
     );
   }
   const secret = fs.readFileSync(paths.secretPath, "utf8").trim();

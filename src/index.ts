@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { handlePermissionsSubcommand } from "./cli/permissions-commands.js";
 import {
   getArgValue,
   handleCliSubcommand,
@@ -30,7 +31,7 @@ function resolveMode(argv: string[]): "stdio" | "daemon" | "bridge" {
 
 async function main() {
   const argv = process.argv.slice(2);
-  if (await handleCliSubcommand(argv)) {
+  if ((await handlePermissionsSubcommand(argv)) || (await handleCliSubcommand(argv))) {
     return;
   }
 

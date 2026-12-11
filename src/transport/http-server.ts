@@ -173,6 +173,8 @@ export async function startHttpDaemon(
           name: core.config.serverName,
           version: core.config.serverVersion,
           authMode: oauth ? "oauth" : "none",
+          toolExposure: core.permissionEngine.getToolExposure(),
+          readOnlyMode: core.permissionEngine.isReadOnlyMode(),
           activeSessions: sessions.size,
           activeTasks: core.taskManager.getActiveCount(),
           activeProcesses: core.processRegistry.getActiveCount(),
@@ -318,15 +320,13 @@ export async function startHttpDaemon(
   actualPort = typeof addr === "object" && addr ? addr.port : port;
   const url = `http://${host}:${actualPort}/mcp`;
 
-  let adminIpc: AdminIpcServerHandle | undefined;
-  if (oauth) {
-    const stateDir = options.stateDir ?? core.config.runtime.stateDir;
-    adminIpc = await startAdminIpcServer({
-      stateDir,
-      oauth,
-      getActiveSessionCount: () => sessions.size,
-    });
-  }
+  const stateDir = options.stateDir ?? core.config.runtime.stateDir;
+  const adminIpc: AdminIpcServerHandle = await startAdminIpcServer({
+    stateDir,
+    oauth,
+    permissionEngine: core.permissionEngine,
+    getActiveSessionCount: () => sessions.size,
+  });
 
   const close = async () => {
     if (adminIpc) {

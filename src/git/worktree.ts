@@ -64,7 +64,13 @@ export interface WorktreeEntry {
 
 export async function listGitWorktrees(workdir: string): Promise<WorktreeEntry[]> {
   const repoRoot = await resolveGitTopLevel(workdir);
-  const { stdout } = await runGit(repoRoot, ["worktree", "list", "--porcelain"]);
+  const { stdout } = await runGit(repoRoot, [
+    "-c",
+    "core.fsmonitor=false",
+    "worktree",
+    "list",
+    "--porcelain",
+  ]);
   const blocks = stdout.trim().split(/\r?\n\r?\n/).filter(Boolean);
 
   return blocks.map((block) => {

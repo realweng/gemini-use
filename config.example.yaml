@@ -19,6 +19,16 @@ security:
     - "~/workspace"
   allowAllPaths: false
 
+# Server-side tool exposure & permission governance (v0.9.0+)
+# Set toolExposure: grouped to collapse 25 tools into gemini_use_read + gemini_use_write (recommended on macOS)
+permissions:
+  toolExposure: flat
+  allowActions:
+    - "*"
+  denyActions: []
+  readOnlyMode: false
+  auditLog: true
+
 # Read-only local skill roots (default: ["~/.agents"]; set [] to disable)
 skills:
   roots:

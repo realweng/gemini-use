@@ -42,26 +42,79 @@ function isWithinRoot(target: string, root: NormalizedRoot): boolean {
   return normTarget === normRoot || normTarget.startsWith(`${normRoot}${path.sep}`);
 }
 
+function resolveRealSyncWithAncestorFallback(lexicalPath: string): {
+  real: string;
+  existingAncestor: string;
+} {
+  try {
+    const real = fs.realpathSync(lexicalPath);
+    return { real, existingAncestor: real };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") {
+      return { real: lexicalPath, existingAncestor: lexicalPath };
+    }
+  }
+
+  const tail: string[] = [];
+  let current = lexicalPath;
+  while (true) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return { real: lexicalPath, existingAncestor: current };
+    }
+    tail.unshift(path.basename(current));
+    current = parent;
+    try {
+      const realAncestor = fs.realpathSync(current);
+      return {
+        real: path.join(realAncestor, ...tail),
+        existingAncestor: realAncestor,
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return { real: lexicalPath, existingAncestor: current };
+      }
+    }
+  }
+}
+
+function normalizeRoot(root: string): NormalizedRoot {
+  const resolved = path.resolve(expandHome(root));
+  const { real, existingAncestor } = resolveRealSyncWithAncestorFallback(resolved);
+  return {
+    raw: resolved,
+    real,
+    caseInsensitive: detectCaseInsensitive(existingAncestor),
+  };
+}
+
+function isPathPrefix(candidate: string, base: string, caseInsensitive: boolean): boolean {
+  const normBase = normalizeForCompare(base, caseInsensitive);
+  const normCandidate = normalizeForCompare(candidate, caseInsensitive);
+  if (normBase.endsWith(path.sep)) {
+    return normCandidate.startsWith(normBase);
+  }
+  return normCandidate === normBase || normCandidate.startsWith(`${normBase}${path.sep}`);
+}
+
+function isLexicallyWithinRoot(lexical: string, root: NormalizedRoot): boolean {
+  return (
+    isPathPrefix(lexical, root.raw, root.caseInsensitive) ||
+    isPathPrefix(lexical, root.real, root.caseInsensitive)
+  );
+}
+
 export class PathGuard {
   private readonly roots: NormalizedRoot[];
+  private readonly managedRoots: NormalizedRoot[];
   private readonly allowAllPaths: boolean;
 
-  constructor(allowedRoots: string[], allowAllPaths = false) {
+  constructor(allowedRoots: string[], allowAllPaths = false, managedRoots: string[] = []) {
     this.allowAllPaths = allowAllPaths;
-    this.roots = allowedRoots.map((root) => {
-      const resolved = path.resolve(expandHome(root));
-      let real = resolved;
-      try {
-        real = fs.realpathSync(resolved);
-      } catch {
-        real = resolved;
-      }
-      return {
-        raw: resolved,
-        real,
-        caseInsensitive: detectCaseInsensitive(real),
-      };
-    });
+    this.roots = allowedRoots.map(normalizeRoot);
+    this.managedRoots = managedRoots.map(normalizeRoot);
   }
 
   getPrimaryRoot(): string {
@@ -70,6 +123,10 @@ export class PathGuard {
 
   getAllowedRoots(): string[] {
     return this.roots.map((r) => r.real);
+  }
+
+  getManagedRoots(): string[] {
+    return this.managedRoots.map((r) => r.real);
   }
 
   async resolve(inputPath: string, baseDir?: string): Promise<string> {
@@ -89,22 +146,27 @@ export class PathGuard {
       return realTarget;
     }
 
-    const allowed = this.roots.some((root) => isWithinRoot(realTarget, root));
-    if (!allowed) {
-      const lexicalInside = this.roots.some((root) => {
-        const normRoot = normalizeForCompare(root.raw, root.caseInsensitive);
-        const normLex = normalizeForCompare(lexical, root.caseInsensitive);
-        if (normRoot === path.sep) return true;
-        return normLex === normRoot || normLex.startsWith(`${normRoot}${path.sep}`);
-      });
+    const realInAllowed = this.roots.some((root) => isWithinRoot(realTarget, root));
+    const realInManaged = this.managedRoots.some((root) => isWithinRoot(realTarget, root));
+    const lexicalInAllowed = this.roots.some((root) => isLexicallyWithinRoot(lexical, root));
+    const lexicalInManaged = this.managedRoots.some((root) => isLexicallyWithinRoot(lexical, root));
 
-      if (lexicalInside) {
-        throw new AppError(
-          "SYMLINK_ESCAPE",
-          `Symlink target "${realTarget}" escapes allowed workspace roots (${this.getAllowedRoots().join(", ")}).`
-        );
-      }
+    // Enforce same-compartment containment to prevent cross-root symlink hops
+    if (lexicalInAllowed && !realInAllowed) {
+      throw new AppError(
+        "SYMLINK_ESCAPE",
+        `Symlink target "${realTarget}" escapes allowed workspace roots (${this.getAllowedRoots().join(", ")}).`
+      );
+    }
 
+    if (lexicalInManaged && !realInManaged) {
+      throw new AppError(
+        "SYMLINK_ESCAPE",
+        `Symlink target "${realTarget}" escapes managed workspace roots (${this.getManagedRoots().join(", ")}).`
+      );
+    }
+
+    if (!realInAllowed && !realInManaged) {
       throw new AppError(
         "PATH_OUTSIDE_ROOT",
         `Path "${realTarget}" is outside allowed workspace roots (${this.getAllowedRoots().join(", ")}).`

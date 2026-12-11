@@ -192,4 +192,97 @@ describe("TaskManager", () => {
     expect(out).toMatch(/checkpoint_id:\s*cp-/);
     expect(out).toContain("status: completed");
   });
+
+  it("enforces hard timeout on async tasks via options.timeoutMs and manifest.timeoutMs", async () => {
+    const dir = makeTmpDir();
+    const stateDir = path.join(dir, "state");
+    const workdir = path.join(dir, "proj");
+    fs.mkdirSync(workdir, { recursive: true });
+
+    const config = GlobalConfigSchema.parse({
+      runtime: { stateDir, maxConcurrentTasks: 2 },
+      security: { allowedRoots: [dir] },
+      providers: {
+        fake: { id: "fake", transport: "cli", command: "fake-cli", timeoutMs: 80 },
+      },
+    });
+
+    const registry = new ProviderRegistry(config.providers);
+    const fakeAdapter = new FakeAdapter();
+    fakeAdapter.nextMode = "hang";
+    registry.registerAdapter(fakeAdapter);
+
+    const tm = new TaskManager(config, registry);
+    cleanups.push(() => tm.shutdown());
+    await tm.init();
+
+    // Explicit options.timeoutMs
+    const out1 = await tm.run({
+      providerId: "fake",
+      prompt: "hang explicit",
+      workdir,
+      async: true,
+      isolation: "none",
+      timeoutMs: 60,
+    });
+    const taskId1 = out1.match(/task_id:\s*(\S+)/)?.[1]!;
+    await new Promise((r) => setTimeout(r, 180));
+    const status1 = await tm.status({ taskId: taskId1, offsetLine: 0 });
+    expect(status1).toContain("status: timed_out");
+    expect(status1).toContain('"code":"TIMEOUT"');
+    expect(fakeAdapter.cancelledTasks).toContain(taskId1);
+    expect(tm.getActiveCount()).toBe(0);
+
+    // Fallback to manifest.timeoutMs
+    const out2 = await tm.run({
+      providerId: "fake",
+      prompt: "hang manifest",
+      workdir,
+      async: true,
+      isolation: "none",
+    });
+    const taskId2 = out2.match(/task_id:\s*(\S+)/)?.[1]!;
+    await new Promise((r) => setTimeout(r, 200));
+    const status2 = await tm.status({ taskId: taskId2 });
+    expect(status2).toContain("status: timed_out");
+    expect(tm.getActiveCount()).toBe(0);
+  });
+
+  it("ignores non-positive or NaN timeoutMs without firing immediately", async () => {
+    const dir = makeTmpDir();
+    const stateDir = path.join(dir, "state");
+    const workdir = path.join(dir, "proj");
+    fs.mkdirSync(workdir, { recursive: true });
+
+    const config = GlobalConfigSchema.parse({
+      runtime: { stateDir },
+      security: { allowedRoots: [dir] },
+      providers: {
+        fake: { id: "fake", transport: "cli", command: "fake-cli" },
+      },
+    });
+
+    const registry = new ProviderRegistry(config.providers);
+    const fakeAdapter = new FakeAdapter();
+    fakeAdapter.nextMode = "hang";
+    registry.registerAdapter(fakeAdapter);
+
+    const tm = new TaskManager(config, registry);
+    cleanups.push(() => tm.shutdown());
+    await tm.init();
+
+    const out = await tm.run({
+      providerId: "fake",
+      prompt: "bad timeout",
+      workdir,
+      async: true,
+      isolation: "none",
+      timeoutMs: Number.NaN,
+    });
+    const taskId = out.match(/task_id:\s*(\S+)/)?.[1]!;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(tm.getActiveCount()).toBe(1);
+    const cancelled = await tm.status({ taskId, cancel: true });
+    expect(cancelled).toContain("status: cancelled");
+  });
 });

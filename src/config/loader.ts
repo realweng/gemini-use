@@ -70,12 +70,12 @@ export function buildDefaultProviders(): Record<string, ProviderManifest> {
       displayName: "Kimi Code CLI",
       transport: "cli",
       command: "kimi",
-      args: ["-p", "{{prompt}}"],
-      resumeArgs: ["-S", "{{sessionId}}", "-p", "{{prompt}}"],
+      args: ["-p", "{{prompt}}", "--output-format", "stream-json"],
+      resumeArgs: ["-S", "{{sessionId}}", "-p", "{{prompt}}", "--output-format", "stream-json"],
       promptVia: "arg",
-      parser: "plain-text",
+      parser: "ndjson-generic",
       acpPermissionPolicy: "allow_once",
-      capabilities: { streaming: true, sessionResume: true, cancel: true, structuredEvents: false },
+      capabilities: { streaming: true, sessionResume: true, cancel: true, structuredEvents: true },
     },
     aider: {
       id: "aider",
@@ -152,6 +152,7 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
   const fileRuntime = (fileCfg.runtime ?? {}) as Record<string, unknown>;
   const fileSecurity = (fileCfg.security ?? {}) as Record<string, unknown>;
   const fileTransport = (fileCfg.transport ?? {}) as Record<string, unknown>;
+  const filePermissions = (fileCfg.permissions ?? {}) as Record<string, unknown>;
   const fileSkills = (fileCfg.skills ?? {}) as Record<string, unknown>;
   const fileProcesses = (fileCfg.processes ?? {}) as Record<string, unknown>;
   const fileProviders = (fileCfg.providers ?? {}) as Record<string, Record<string, unknown>>;
@@ -251,6 +252,27 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
             .map((s) => path.resolve(expandHome(s)));
   }
 
+  const envToolExposure = env.GEMINI_USE_TOOL_EXPOSURE?.trim().toLowerCase();
+  let toolExposure = filePermissions.toolExposure;
+  if (envToolExposure !== undefined && envToolExposure !== "") {
+    if (envToolExposure !== "flat" && envToolExposure !== "grouped") {
+      throw new AppError(
+        "INVALID_INPUT",
+        `GEMINI_USE_TOOL_EXPOSURE must be "flat" or "grouped", got "${env.GEMINI_USE_TOOL_EXPOSURE}".`
+      );
+    }
+    toolExposure = envToolExposure;
+  }
+
+  // Monotonically hardening: env=true/1 enables readOnlyMode; env=false/0 never weakens config.yaml
+  const envReadOnly = parseBoolEnv(env.GEMINI_USE_READ_ONLY);
+  const readOnlyMode =
+    envReadOnly === true
+      ? true
+      : typeof filePermissions.readOnlyMode === "boolean"
+        ? filePermissions.readOnlyMode
+        : false;
+
   const merged = {
     serverName: typeof fileCfg.serverName === "string" ? fileCfg.serverName : "gemini-use",
     serverVersion: typeof fileCfg.serverVersion === "string" ? fileCfg.serverVersion : SERVER_VERSION,
@@ -266,6 +288,11 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
     },
     transport: {
       ...fileTransport,
+    },
+    permissions: {
+      ...filePermissions,
+      ...(toolExposure !== undefined ? { toolExposure } : {}),
+      readOnlyMode,
     },
     skills: {
       ...fileSkills,

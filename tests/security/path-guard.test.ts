@@ -64,4 +64,60 @@ describe("PathGuard", () => {
     const guard = new PathGuard([allowed], false);
     await expect(guard.resolve("   ")).rejects.toBeInstanceOf(AppError);
   });
+
+  it("permits non-existent managedRoots without exposing them in allowedRoots and blocks cross-compartment symlinks", async () => {
+    const allowed = makeTmpDir("gemini-use-allowed-");
+    const stateParent = makeTmpDir("gemini-use-state-");
+    const outside = makeTmpDir("gemini-use-outside-");
+    const symlinkBase = path.join(makeTmpDir("gemini-use-linkbase-"), "state-link");
+    fs.symlinkSync(stateParent, symlinkBase);
+
+    const managedWorktrees = path.join(symlinkBase, "worktrees");
+    const guard = new PathGuard([allowed], false, [managedWorktrees]);
+
+    expect(guard.getPrimaryRoot()).toBe(fs.realpathSync(allowed));
+    expect(guard.getAllowedRoots()).toEqual([fs.realpathSync(allowed)]);
+    expect(guard.getManagedRoots()).toEqual([path.join(fs.realpathSync(stateParent), "worktrees")]);
+
+    // Worktree subdir created after construction resolves cleanly
+    const wtDir = path.join(stateParent, "worktrees", "kimi-1234");
+    fs.mkdirSync(wtDir, { recursive: true });
+    const wtFile = path.join(wtDir, "index.ts");
+    fs.writeFileSync(wtFile, "export const x = 1;\n", "utf8");
+    const resolvedWt = await guard.resolve(wtFile);
+    expect(resolvedWt).toBe(fs.realpathSync(wtFile));
+
+    // Sibling prefix collision is rejected
+    const evilSibling = path.join(stateParent, "worktrees-evil", "file.ts");
+    await expect(guard.resolve(evilSibling)).rejects.toMatchObject({
+      code: "PATH_OUTSIDE_ROOT",
+    });
+
+    // Cross-compartment symlink: allowedRoot -> managedRoot must be SYMLINK_ESCAPE
+    const hopToManaged = path.join(allowed, "hop-to-wt");
+    fs.symlinkSync(wtDir, hopToManaged);
+    await expect(guard.resolve(path.join(hopToManaged, "index.ts"))).rejects.toMatchObject({
+      code: "SYMLINK_ESCAPE",
+    });
+
+    // Cross-compartment symlink: managedRoot -> allowedRoot must be SYMLINK_ESCAPE
+    const allowedFile = path.join(allowed, "app.ts");
+    fs.writeFileSync(allowedFile, "export {};\n", "utf8");
+    const hopToAllowed = path.join(wtDir, "hop-to-allowed");
+    fs.symlinkSync(allowed, hopToAllowed);
+    await expect(
+      guard.resolve(path.join(managedWorktrees, "kimi-1234", "hop-to-allowed", "app.ts"))
+    ).rejects.toMatchObject({
+      code: "SYMLINK_ESCAPE",
+    });
+
+    // Symlink escaping managedRoot -> outside must be SYMLINK_ESCAPE
+    const hopToOutside = path.join(wtDir, "hop-to-outside");
+    fs.symlinkSync(outside, hopToOutside);
+    await expect(
+      guard.resolve(path.join(managedWorktrees, "kimi-1234", "hop-to-outside", "x.txt"))
+    ).rejects.toMatchObject({
+      code: "SYMLINK_ESCAPE",
+    });
+  });
 });

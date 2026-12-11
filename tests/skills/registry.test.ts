@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { PathGuard } from "../../src/security/path-guard.js";
 import { SkillRegistry } from "../../src/skills/registry.js";
 import { handleFsEdit } from "../../src/tools/fs.js";
-import { handleSkillInspect, handleSkillRun, sanitizeSkillEnv } from "../../src/tools/skill.js";
+import {
+  handleSkillInspect,
+  handleSkillRun,
+  parseShebangCommand,
+  sanitizeSkillEnv,
+} from "../../src/tools/skill.js";
 
 const tmpDirs: string[] = [];
 
@@ -179,9 +184,23 @@ describe("SkillRegistry & skill_inspect / skill_run", () => {
       expect(parsedFail.stdout.length).toBeLessThanOrEqual(6_200);
       expect(parsedFail.stderr.length).toBeLessThanOrEqual(4_200);
 
-      // Non-executable Windows script on POSIX exercises spawnError -> INTERNAL_ERROR path
+      // Non-executable script WITH valid shebang (0o644 + CRLF) executes via interpreter fallback
+      const nonExecScript = path.join(scriptsDir, "no-exec.sh");
+      fs.writeFileSync(nonExecScript, "#!/usr/bin/env sh\r\necho \"FALLBACK=$1\"\r\n", {
+        mode: 0o644,
+      });
+      const fallbackOut = await handleSkillRun(ctx, {
+        skill: "runner-demo",
+        script: "no-exec.sh",
+        args: ["works"],
+        cwd: workspace,
+      });
+      expect(fallbackOut).toContain("exit_code=0");
+      expect(fallbackOut).toContain("FALLBACK=works");
+
+      // Non-executable Windows script without shebang on POSIX still fails with INTERNAL_ERROR
       const ps1File = path.join(scriptsDir, "win-only.ps1");
-      fs.writeFileSync(ps1File, "Write-Output 'hi'\n", "utf8");
+      fs.writeFileSync(ps1File, "Write-Output 'hi'\n", { mode: 0o644 });
       await expect(
         handleSkillRun(ctx, { skill: "runner-demo", script: "win-only.ps1", cwd: workspace })
       ).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
@@ -210,4 +229,38 @@ describe("SkillRegistry & skill_inspect / skill_run", () => {
     });
     expect(pageOut).not.toContain("\r");
   }, 15_000);
+
+  it("parseShebangCommand validates allowlisted interpreters and blocks env/flag injection", () => {
+    expect(parseShebangCommand("#!/bin/sh")).toEqual({ command: "/bin/sh", args: [] });
+    expect(parseShebangCommand("#!/bin/sh -e")).toEqual({ command: "/bin/sh", args: ["-e"] });
+    expect(parseShebangCommand("#! /usr/bin/env   python3  ")).toEqual({
+      command: "/usr/bin/env",
+      args: ["--", "python3"],
+    });
+    expect(parseShebangCommand("#!/usr/bin/env -S node --no-warnings")).toEqual({
+      command: "/usr/bin/env",
+      args: ["--", "node", "--no-warnings"],
+    });
+    expect(parseShebangCommand("#!/usr/bin/python3 -u")).toEqual({
+      command: "/usr/bin/python3",
+      args: ["-u"],
+    });
+
+    // Reject unsafe, untrusted-dir, or malformed shebangs
+    expect(parseShebangCommand("")).toBeNull();
+    expect(parseShebangCommand("#!")).toBeNull();
+    expect(parseShebangCommand("#!python3")).toBeNull();
+    expect(parseShebangCommand("#!/bin/sh\necho hi")).toBeNull();
+    expect(parseShebangCommand("#!/bin/sh\0")).toBeNull();
+    expect(parseShebangCommand("#!/usr/bin/env NODE_OPTIONS=--evil node")).toBeNull();
+    expect(parseShebangCommand("#!/usr/bin/env -u PATH python3")).toBeNull();
+    expect(parseShebangCommand("#!/usr/bin/env -S sh -x\\_-c\\_id")).toBeNull();
+    expect(parseShebangCommand("#!/bin/sh -c")).toBeNull();
+    expect(parseShebangCommand("#!/bin/sh -xc")).toBeNull();
+    expect(parseShebangCommand("#!/usr/bin/python3 /tmp/evil.py")).toBeNull();
+    expect(parseShebangCommand("#!/usr/bin/python3 -m")).toBeNull();
+    expect(parseShebangCommand("#!/tmp/evil/python3")).toBeNull();
+    expect(parseShebangCommand("#!/usr/bin/../../bin/sh")).toBeNull();
+    expect(parseShebangCommand("#!/usr/bin/curl")).toBeNull();
+  });
 });

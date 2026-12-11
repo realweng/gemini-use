@@ -60,3 +60,10 @@ Pick the lightest path with minimal confirmation prompts while keeping changes r
 - For files larger than 2 MB, `fs_read` streams and returns `sha256: null`; omit `expected_hash` or narrow the edit.
 - Prefer `git_checkpoint` + `git_rollback` over destructive `git reset --hard` or `git clean -fdx` in `shell_exec`, because `git_rollback` preserves `.gitignore` files such as `.env`.
 - On macOS, run `gemini-use` in Daemon (`npm run daemon`) + `--bridge` mode whenever `shell_exec` needs Login Keychain, system TLS, `gh`, or SSH access outside Gemini App's Seatbelt sandbox.
+
+## Grouped Tool Exposure (v0.9.0+)
+
+When `permissions.toolExposure: "grouped"` is enabled, `gemini-use` exposes `gemini_use_read` and `gemini_use_write` instead of 25 separate tools:
+- Route all read-only actions (`fs_read`, `fs_read_many`, `fs_search`, `repo_gather`, `git_inspect`, `git_diff`, `git_worktree_list`, `process_inspect`, `skill_inspect`, `agent_status`, `agent_list_providers`, `mcp_proxy_status`) through `gemini_use_read({ action, params })`.
+- Route all mutating/execution actions (`fs_edit`, `fs_batch_edit`, `shell_exec`, `shell_batch`, `process_control`, `skill_run`, `git_checkpoint`, `git_rollback`, `git_stage_and_commit`, `git_worktree_apply`, `git_worktree_cleanup`, `agent_run`, `agent_cancel`, `mcp_proxy_call`) through `gemini_use_write({ action, params })`.
+- Call `gemini_use_read({ action: "describe", params: { action: "<name>" } })` whenever unsure of required or optional fields.

@@ -19,7 +19,19 @@ function createNdjsonParser(
       if (!line.trim()) return [];
       const ts = Date.now();
       if (stream === "stderr") {
-        return [{ type: "output", ts, stream, text: line }];
+        const events: NormalizedAgentEvent[] = [];
+        if (variant === "ndjson-generic") {
+          // Strip ANSI escape sequences before extracting Kimi session ID
+          const cleanLine = line.replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "");
+          const resumeMatch = cleanLine.match(
+            /To resume this session:\s+kimi\s+(?:-r|-S|--session)\s+["']?([A-Za-z0-9][A-Za-z0-9._:-]*)["']?/
+          );
+          if (resumeMatch?.[1]) {
+            maybeEmitSession(ts, resumeMatch[1], events);
+          }
+        }
+        events.push({ type: "output", ts, stream, text: line });
+        return events;
       }
 
       let obj: Record<string, unknown>;

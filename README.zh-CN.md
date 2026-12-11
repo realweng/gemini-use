@@ -76,8 +76,8 @@ sequenceDiagram
     Agent-->>MCP: stdout / NDJSON / ACP session/update
     MCP->>DB: 追加 JSONL 事件 (seq) + 20/80 头尾缓冲
     MCP-->>User: 可选推送 notifications/progress
-    User->>MCP: agent_status(task_id, offset_line)
-    MCP-->>User: 返回增量事件与 next_offset_line
+    User->>MCP: agent_status(task_id, wait_ms=45000, offset_line)
+    MCP-->>User: 实时进度推送 + 完成结果或增量事件与 next_offset_line
   end
   User->>MCP: git_diff(workdir)
   alt 改动验收通过
@@ -161,7 +161,7 @@ permissions:
 - **可执行本地技能 (`src/skills/registry.ts`, `src/tools/skill.ts`)** `skill_inspect` 会扫描 `~/.agents` 下的本地技能，自动跳过 `.disabled-*` 目录，支持 `@scope` 命名空间与大文件目录分页读取；`skill_run` 不经过 Shell，直接用 `execFile` 运行 `<skillDir>/scripts/*`，并做 `realpath` 边界检查与敏感环境变量剥离。
 - **零污染 Git 快照、审查与并行 Worktree (`src/git/`)** `git_checkpoint` 借临时 `GIT_INDEX_FILE` 依次跑 `read-tree HEAD`、`add -A`、`write-tree`、`commit-tree` 和 `update-ref refs/gemini-use/checkpoints/<id>`，把已跟踪和未跟踪的文件一起拍下来，完全不碰你自己的 stash 栈。`git_rollback` 只跑 `git clean -fd`（不加 `-x`），保留 `.env` 等被 `.gitignore` 忽略的文件。`git_diff` 拒绝以 `-` 开头的 `base` 参数并强制 `--no-ext-diff --no-textconv`，防参数注入。`isolation: "worktree"` 会把并发 Agent 放进 `~/.gemini-use/state/worktrees/<taskId>` 的独立分支里，跑完验收没问题再 `git_worktree_apply` 合回来。
 - **声明式多 Agent 与双向 ACP (`src/providers/`)** 想接新的 CLI、HTTP 或 ACP Agent，改 `config.yaml` 就行，不用动代码。`AcpAdapter` 走完整的双向 JSON-RPC 2.0 会话（`initialize`、`session/new` / `session/load`、`session/prompt`），Agent 反向调用的 `fs/read_text_file` 和 `fs/write_text_file` 一样要过 `PathGuard`。
-- **SQLite 持久化与有界内存 (`src/runtime/`)** 任务状态存在 Node 原生 `node:sqlite` 的 `tasks.db` 里，重启时会自动对账僵尸进程（macOS 和 Linux 查 `ps`，Windows 查 `tasklist`）并按 TTL 清理旧记录和 `.jsonl` 日志。实时输出在内存里只留 `20% 头 + 80% 尾` 防止爆内存，完整事件流落盘到 `<stateDir>/logs/<taskId>.jsonl`。
+- **SQLite 持久化与有界内存 (`src/runtime/`)** 任务状态存在 Node 原生 `node:sqlite` 的 `tasks.db` 里，重启时会自动对账僵尸进程（macOS 和 Linux 查 `ps`，Windows 查 `tasklist`）并按 TTL 清理旧记录和 `.jsonl` 日志。实时输出在内存里只留 `20% 头 + 80% 尾` 防止爆内存，完整事件流落盘到 `<stateDir>/logs/<taskId>.jsonl`。开启 `runtime.notifyOnComplete: true` 后，无活跃 `wait_ms` 监听的后台任务结束时会发送原生桌面通知（支持 macOS、Linux、Windows 与 WSL2）。
 - **内置 OAuth 2.0 远程配对 (`src/transport/oauth-provider.ts`)** 远程配对窗口平时默认关闭，必须在本机终端手动开 5 分钟临时窗口并核对 8 位一次性 Passcode。Token 只存哈希在 `oauth.db` 里，强制 PKCE S256，其中 Public Client（`none`）执行单次 Refresh Token 轮换与重放全族吊销，Confidential Client（`client_secret_*`）依靠客户端密钥认证、90 天家族硬上限和显式吊销保持稳定 Refresh Token，避免分布式后端并发刷新误断连；开箱兼容 Gemini Desktop 的 `oauth-redirect*.googleusercontent.com` 回调（单客户端最多 10 个 `redirect_uris`）与 Chromium / Edge 同源 `Referrer-Policy`。
 - **下游 MCP 聚合网关 (`src/mcp-proxy/`)** 在 `config.yaml` 的 `mcpServers` 里配好外部 stdio 或 Streamable HTTP MCP，就会以 `<serverId>__<toolName>` 的形式挂进来，支持 `allowTools` / `denyTools` 通配符过滤（`deny` 优先）和统一审计。
 
@@ -191,7 +191,7 @@ permissions:
 | | `git_rollback` | `gemini_use_write` | 回滚到指定快照，保留 `.env` 等 `.gitignore` 文件 |
 | | `git_worktree_apply` | `gemini_use_write` | 自动提交隔离 worktree 改动并合并回主仓库 |
 | | `git_worktree_cleanup` | `gemini_use_write` | 清理隔离 worktree 并删除对应分支 |
-| **Agent 委派** | `agent_status` | `gemini_use_read` | 查询持久化任务状态与增量 JSONL 日志（`offset_line`）；传 `cancel: true` 会升级为写权限并在 `gemini_use_read` 中被拦截 |
+| **Agent 委派** | `agent_status` | `gemini_use_read` | 查询持久化任务状态、带实时进度的长轮询等待（`wait_ms`，最高 300000 ms）与增量 JSONL 日志（`offset_line`）；传 `cancel: true` 会升级为写权限并在 `gemini_use_read` 中被拦截 |
 | | `agent_list_providers` | `gemini_use_read` | 列出已注册 Provider 能力并支持健康检查（`check_health: true`） |
 | | `agent_run` | `gemini_use_write` | 委派任务给任意 CLI / HTTP / ACP Provider，支持 `checkpoint` 或 `worktree` 隔离与进度流式推送 |
 | | `agent_cancel` *(grouped)* | `gemini_use_write` | 写入口专用取消动作，按 `task_id` 终止运行中的后台 Agent 任务 |

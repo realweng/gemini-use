@@ -1,10 +1,12 @@
 import fs from "node:fs";
+import type { IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import { GlobalConfigSchema } from "../../src/config/schema.js";
 import { createRuntimeCore } from "../../src/server.js";
-import { startHttpDaemon } from "../../src/transport/http-server.js";
+import { readJsonBody, startHttpDaemon } from "../../src/transport/http-server.js";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -43,6 +45,9 @@ describe("HTTP Daemon (non-OAuth mode)", () => {
       authToken: "secret-static-token",
     });
     cleanups.push(() => daemon.close());
+
+    expect(daemon.server.requestTimeout).toBe(0);
+    expect(daemon.server.headersTimeout).toBe(60_000);
 
     const baseUrl = daemon.url.replace(/\/mcp$/, "");
 
@@ -129,5 +134,14 @@ describe("HTTP Daemon (non-OAuth mode)", () => {
     // Unsupported method -> 405
     const badMethod = await fetch(`${baseUrl}/mcp`, { method: "PUT", headers: authHeaders });
     expect(badMethod.status).toBe(405);
+  });
+
+  it("rejects stalled POST bodies with 408 Request Timeout even when server.requestTimeout is 0", async () => {
+    const stalled = new PassThrough();
+    stalled.write("{\"partial\":");
+    await expect(
+      readJsonBody(stalled as unknown as IncomingMessage, 1024, 40)
+    ).rejects.toMatchObject({ status: 408, message: "Request Timeout" });
+    expect(stalled.destroyed).toBe(true);
   });
 });

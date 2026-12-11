@@ -76,8 +76,8 @@ sequenceDiagram
     Agent-->>MCP: stdout / NDJSON / ACP session/update
     MCP->>DB: Append JSONL event (seq) + 20/80 Head/Tail buffer
     MCP-->>User: Optional notifications/progress
-    User->>MCP: agent_status(task_id, offset_line)
-    MCP-->>User: Incremental events + next_offset_line
+    User->>MCP: agent_status(task_id, wait_ms=45000, offset_line)
+    MCP-->>User: Live progress + completion or incremental events + next_offset_line
   end
   User->>MCP: git_diff(workdir)
   alt Changes verified
@@ -161,7 +161,7 @@ permissions:
 - **Executable Local Skills (`src/skills/registry.ts`, `src/tools/skill.ts`)** `skill_inspect` discovers skills under `~/.agents`, skips `.disabled-*` folders, supports `@scope` namespaces, and paginates large docs with a TOC. `skill_run` executes `<skillDir>/scripts/*` directly via shell-free `execFile` with `realpath` containment and environment sanitization.
 - **Zero-Stash Git Checkpoints, Inspection & Worktrees (`src/git/`)** `git_checkpoint` builds a snapshot with a temporary `GIT_INDEX_FILE` (`read-tree HEAD`, `add -A`, `write-tree`, `commit-tree`, `update-ref refs/gemini-use/checkpoints/<id>`), capturing both tracked and untracked files without touching your stash stack. `git_rollback` runs `git clean -fd` (never `-x`) so `.env` and other `.gitignore` files survive. `git_diff` blocks flag-injection `base` values starting with `-` and enforces `--no-ext-diff --no-textconv`. `isolation: "worktree"` puts concurrent agents on isolated branches under `~/.gemini-use/state/worktrees/<taskId>` until you merge with `git_worktree_apply`.
 - **Declarative Providers & Bidirectional ACP (`src/providers/`)** Wire up any CLI, HTTP, or ACP agent in `config.yaml` without touching TypeScript. `AcpAdapter` speaks full bidirectional JSON-RPC 2.0 (`initialize`, `session/new` / `session/load`, `session/prompt`) and enforces `PathGuard` on agent `fs/read_text_file` and `fs/write_text_file` callbacks.
-- **SQLite Persistence & Bounded Memory (`src/runtime/`)** Task state lives in Node's built-in `node:sqlite` (`tasks.db`), with startup zombie reconciliation (`ps` on POSIX, `tasklist` on Windows) and TTL cleanup. Live previews keep a `20% Head + 80% Tail` character buffer in memory while full structured events stream to `<stateDir>/logs/<taskId>.jsonl`.
+- **SQLite Persistence & Bounded Memory (`src/runtime/`)** Task state lives in Node's built-in `node:sqlite` (`tasks.db`), with startup zombie reconciliation (`ps` on POSIX, `tasklist` on Windows) and TTL cleanup. Live previews keep a `20% Head + 80% Tail` character buffer in memory while full structured events stream to `<stateDir>/logs/<taskId>.jsonl`. Optional `runtime.notifyOnComplete: true` sends native desktop notifications (macOS, Linux, Windows, WSL2) when unwatched background agent tasks finish.
 - **Built-in OAuth 2.0 Remote Pairing (`src/transport/oauth-provider.ts`)** Pairing stays closed by default until you open a 5-minute window from your local terminal and confirm an 8-character passcode. Tokens are stored hash-only in `oauth.db` with PKCE S256: public clients (`none`) enforce single-use refresh token rotation and replay revocation, while confidential clients (`client_secret_*`) keep a stable refresh token bounded by client authentication, a 90-day family TTL cap, and explicit revocation so distributed backend workers never trigger false disconnects. Out of the box it allows Gemini Desktop's `oauth-redirect*.googleusercontent.com` callbacks (up to 10 `redirect_uris` per client) and sends `Referrer-Policy: same-origin` for Chromium and Edge.
 - **Downstream MCP Proxy (`src/mcp-proxy/`)** Declare external stdio or Streamable HTTP MCP servers under `mcpServers` in `config.yaml` to expose their tools as `<serverId>__<toolName>` with wildcard `allowTools`/`denyTools` filtering (deny wins) and unified audit logging.
 
@@ -191,7 +191,7 @@ In `flat` mode, the 25 core actions below are registered as individual MCP tools
 | | `git_rollback` | `gemini_use_write` | Roll back to a checkpoint while keeping ignored files like `.env` |
 | | `git_worktree_apply` | `gemini_use_write` | Auto-commit dirty worktree changes and merge into the main repository |
 | | `git_worktree_cleanup` | `gemini_use_write` | Remove an isolated worktree and delete its branch |
-| **Agents** | `agent_status` | `gemini_use_read` | Query persisted task status and incremental JSONL logs (`offset_line`); `cancel: true` escalates to write and is rejected under `gemini_use_read` |
+| **Agents** | `agent_status` | `gemini_use_read` | Query persisted task status, long-poll with live progress (`wait_ms`, up to 300000 ms), and read incremental JSONL logs (`offset_line`); `cancel: true` escalates to write and is rejected under `gemini_use_read` |
 | | `agent_list_providers` | `gemini_use_read` | List registered providers and run health checks (`check_health: true`) |
 | | `agent_run` | `gemini_use_write` | Delegate tasks to any CLI / HTTP / ACP provider (`checkpoint` or `worktree`) with MCP progress streaming |
 | | `agent_cancel` *(grouped)* | `gemini_use_write` | Dedicated write-tier action to cancel a running background agent task by `task_id` |

@@ -42,14 +42,14 @@ Pick the lightest path with minimal confirmation prompts while keeping changes r
 
 1. If unsure which local agents are available, call `agent_list_providers(check_health: true)` first.
 2. Keep `isolation: "checkpoint"` (the default) on `agent_run` so `gemini-use` captures both tracked and untracked files without touching the user's stash stack. Use `isolation: "none"` only for non-Git folders or read-only analysis.
-3. Call `agent_run` with `async: true` and a self-contained prompt (explicit file paths, constraints, and verification command).
-4. Poll progress incrementally with `agent_status(task_id, offset_line)` instead of dumping full logs every turn.
+3. Call `agent_run` with `async: true` and a self-contained prompt (explicit file paths, constraints, and verification command) so `task_id` is captured immediately and never lost on disconnect.
+4. Immediately wait for completion with live progress using `agent_status(task_id, wait_ms: 45000)`. If it returns `wait_timed_out: true` while still `running`, chain up to 2–3 bounded `agent_status(task_id, wait_ms: 45000, offset_line: <next_offset_line>)` calls within the same turn; if still running after that budget, surface current progress and `task_id` to the user cleanly.
 5. After completion, inspect changes with `git_diff`. If the agent broke the working tree or went off-spec, immediately restore with `git_rollback(workdir, checkpoint_id)`.
 
 ### Path C: Parallel or Speculative Delegation (`worktree`)
 
 1. Call `agent_run` with `isolation: "worktree"` and `async: true` for each independent task.
-2. Track each task with `agent_status(task_id, offset_line)` and inspect its isolated changes using `git_diff(workdir: <worktree_path>)`.
+2. Track each task with `agent_status(task_id, wait_ms: 45000, offset_line)` and inspect its isolated changes using `git_diff(workdir: <worktree_path>)`.
 3. Once verified, merge cleanly into the main repo with `git_worktree_apply(workdir, target: <task_id>, cleanup: true)`.
 4. For abandoned worktrees, clean up with `git_worktree_cleanup(workdir, target: <task_id>, delete_branch: true)`. Use `git_worktree_list(workdir)` to audit active worktrees.
 

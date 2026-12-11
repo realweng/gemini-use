@@ -73,6 +73,7 @@ export const RuntimeConfigSchema = z.object({
   maxConcurrentTasks: z.number().int().min(1).max(64).default(4),
   taskTtlHours: z.number().positive().default(72),
   stateDir: z.string().min(1),
+  notifyOnComplete: z.boolean().default(false),
 });
 
 export const SecurityConfigSchema = z.object({
@@ -99,7 +100,7 @@ export const ProcessesConfigSchema = z.object({
 
 export const MIN_PORT = 1024;
 export const MAX_PORT = 65535;
-export const SERVER_VERSION = "0.9.0";
+export const SERVER_VERSION = "0.10.1";
 
 export const TransportConfigSchema = z
   .object({

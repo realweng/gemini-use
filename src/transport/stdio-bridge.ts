@@ -495,6 +495,53 @@ export async function ensureDaemonRunning(
   );
 }
 
+export const BRIDGE_CALL_TOOL_TIMEOUT_MS = 360_000;
+export const BRIDGE_CALL_TOOL_MAX_TOTAL_TIMEOUT_MS = 660_000;
+
+export interface BridgeCallToolExtra {
+  _meta?: { progressToken?: string | number };
+  signal?: AbortSignal;
+  sendNotification?: (notification: {
+    method: "notifications/progress";
+    params: {
+      progressToken: string | number;
+      progress: number;
+      total?: number;
+      message?: string;
+    };
+  }) => Promise<void>;
+}
+
+export function buildBridgeCallToolOptions(extra?: BridgeCallToolExtra) {
+  const progressToken = extra?._meta?.progressToken;
+  const hasProgress =
+    progressToken !== undefined && typeof extra?.sendNotification === "function";
+
+  return {
+    timeout: BRIDGE_CALL_TOOL_TIMEOUT_MS,
+    resetTimeoutOnProgress: true,
+    maxTotalTimeout: BRIDGE_CALL_TOOL_MAX_TOTAL_TIMEOUT_MS,
+    ...(extra?.signal ? { signal: extra.signal } : {}),
+    ...(hasProgress
+      ? {
+          onprogress: (progress: { progress: number; total?: number; message?: string }) => {
+            void extra!
+              .sendNotification!({
+                method: "notifications/progress",
+                params: {
+                  progressToken,
+                  progress: progress.progress,
+                  ...(progress.total !== undefined ? { total: progress.total } : {}),
+                  ...(progress.message !== undefined ? { message: progress.message } : {}),
+                },
+              })
+              .catch(() => {});
+          },
+        }
+      : {}),
+  };
+}
+
 export async function startStdioBridge(options: StdioBridgeOptions): Promise<void> {
   const daemonState = await ensureDaemonRunning(options);
   console.error(
@@ -511,13 +558,13 @@ export async function startStdioBridge(options: StdioBridgeOptions): Promise<voi
   });
 
   const upstreamClient = new Client(
-    { name: "gemini-use-bridge", version: "0.8.0" },
+    { name: "gemini-use-bridge", version: "0.10.1" },
     { capabilities: {} }
   );
   await upstreamClient.connect(upstreamTransport);
 
   const localServer = new Server(
-    { name: "gemini-use-bridge", version: "0.8.0" },
+    { name: "gemini-use-bridge", version: "0.10.1" },
     { capabilities: { tools: {} } }
   );
 
@@ -526,30 +573,13 @@ export async function startStdioBridge(options: StdioBridgeOptions): Promise<voi
   });
 
   localServer.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    const progressToken = extra?._meta?.progressToken;
     const result = await upstreamClient.callTool(
       {
         name: request.params.name,
         arguments: request.params.arguments,
       },
       undefined,
-      progressToken !== undefined && typeof extra?.sendNotification === "function"
-        ? {
-            onprogress: (progress) => {
-              void extra
-                .sendNotification({
-                  method: "notifications/progress",
-                  params: {
-                    progressToken,
-                    progress: progress.progress,
-                    ...(progress.total !== undefined ? { total: progress.total } : {}),
-                    ...(progress.message !== undefined ? { message: progress.message } : {}),
-                  },
-                })
-                .catch(() => {});
-            },
-          }
-        : undefined
+      buildBridgeCallToolOptions(extra as BridgeCallToolExtra)
     );
     return result;
   });

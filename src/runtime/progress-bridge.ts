@@ -23,6 +23,9 @@ export interface ProgressBridgeOptions {
 export class ProgressBridge {
   private progress = 0;
   private lastEmitAt = 0;
+  private stopped = false;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private readonly startedAt = Date.now();
   private readonly minIntervalMs: number;
 
   constructor(private readonly options: ProgressBridgeOptions) {
@@ -30,6 +33,8 @@ export class ProgressBridge {
   }
 
   handleEvent(event: NormalizedAgentEvent): void {
+    if (this.stopped) return;
+
     const now = Date.now();
     const isHighPriority = event.type !== "output";
 
@@ -40,7 +45,47 @@ export class ProgressBridge {
     const message = formatEventMessage(event);
     if (!message) return;
 
-    this.lastEmitAt = now;
+    this.emitProgress(
+      message,
+      event.type === "progress" && event.percent !== undefined ? 100 : undefined
+    );
+  }
+
+  startHeartbeat(
+    intervalMs = 15_000,
+    getMessage?: (elapsedMs: number) => string
+  ): void {
+    if (this.stopped || this.heartbeatTimer !== null) return;
+    const safeInterval = Math.max(1_000, Math.floor(intervalMs));
+
+    this.heartbeatTimer = setInterval(() => {
+      if (this.stopped) return;
+      const now = Date.now();
+      if (this.lastEmitAt > 0 && now - this.lastEmitAt < safeInterval) {
+        return;
+      }
+      const elapsedMs = Math.max(0, now - this.startedAt);
+      const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+      const message = getMessage
+        ? getMessage(elapsedMs)
+        : `Agent task still running (${elapsedSec}s elapsed)...`;
+      this.emitProgress(message);
+    }, safeInterval);
+    this.heartbeatTimer.unref();
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private emitProgress(message: string, total?: number): void {
+    if (this.stopped) return;
+    this.lastEmitAt = Date.now();
     this.progress += 1;
 
     const payload: ProgressNotificationPayload = {
@@ -48,7 +93,7 @@ export class ProgressBridge {
       params: {
         progressToken: this.options.progressToken,
         progress: this.progress,
-        ...(event.type === "progress" && event.percent !== undefined ? { total: 100 } : {}),
+        ...(total !== undefined ? { total } : {}),
         message: message.length > 240 ? `${message.slice(0, 237)}...` : message,
       },
     };

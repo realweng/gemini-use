@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  BRIDGE_CALL_TOOL_MAX_TOTAL_TIMEOUT_MS,
+  BRIDGE_CALL_TOOL_TIMEOUT_MS,
+  buildBridgeCallToolOptions,
   computeEndpointHash,
   ensureDaemonRunning,
   isAutoStartEnabled,
@@ -271,5 +274,45 @@ describe("stdio-bridge daemon auto-start & concurrency", () => {
 
     expect(Date.now() - start).toBeLessThan(1_000);
     expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("forwards signal, long timeouts, resetTimeoutOnProgress, and optional onprogress in buildBridgeCallToolOptions", async () => {
+    const controller = new AbortController();
+
+    const withoutToken = buildBridgeCallToolOptions({ signal: controller.signal });
+    expect(withoutToken).toEqual({
+      timeout: BRIDGE_CALL_TOOL_TIMEOUT_MS,
+      resetTimeoutOnProgress: true,
+      maxTotalTimeout: BRIDGE_CALL_TOOL_MAX_TOTAL_TIMEOUT_MS,
+      signal: controller.signal,
+    });
+    expect(withoutToken.onprogress).toBeUndefined();
+
+    const forwarded: unknown[] = [];
+    const withToken = buildBridgeCallToolOptions({
+      _meta: { progressToken: "tok-99" },
+      signal: controller.signal,
+      sendNotification: async (n) => {
+        forwarded.push(n);
+      },
+    });
+    expect(withToken.timeout).toBe(360_000);
+    expect(withToken.resetTimeoutOnProgress).toBe(true);
+    expect(withToken.maxTotalTimeout).toBe(660_000);
+    expect(withToken.signal).toBe(controller.signal);
+    expect(typeof withToken.onprogress).toBe("function");
+
+    withToken.onprogress!({ progress: 3, total: 10, message: "working" });
+    expect(forwarded).toEqual([
+      {
+        method: "notifications/progress",
+        params: {
+          progressToken: "tok-99",
+          progress: 3,
+          total: 10,
+          message: "working",
+        },
+      },
+    ]);
   });
 });

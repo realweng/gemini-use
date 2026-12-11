@@ -28,7 +28,10 @@ export interface AgentRunToolInput {
 export async function handleAgentRunTool(
   ctx: AgentToolsContext,
   input: AgentRunToolInput,
-  onEvent?: (ev: NormalizedAgentEvent) => void
+  extra?: {
+    signal?: AbortSignal;
+    onEvent?: (ev: NormalizedAgentEvent) => void;
+  }
 ): Promise<string> {
   const workdir = await ctx.pathGuard.resolve(input.workdir);
   const repoCfg = loadRepoConfig(workdir);
@@ -51,7 +54,8 @@ export async function handleAgentRunTool(
     isolation: input.isolation ?? repoCfg.defaultIsolation ?? "checkpoint",
     timeoutMs: input.timeout_ms,
     maxOutputChars: repoCfg.maxOutputChars ?? ctx.config.runtime.maxOutputChars,
-    onEvent,
+    signal: extra?.signal,
+    onEvent: extra?.onEvent,
   });
 }
 
@@ -62,6 +66,11 @@ export async function handleAgentStatusTool(
     offset_line?: number;
     tail_lines?: number;
     cancel?: boolean;
+    wait_ms?: number;
+  },
+  extra?: {
+    signal?: AbortSignal;
+    onEvent?: (ev: NormalizedAgentEvent) => void;
   }
 ): Promise<string> {
   return ctx.taskManager.status({
@@ -69,6 +78,9 @@ export async function handleAgentStatusTool(
     offsetLine: input.offset_line,
     tailLines: input.tail_lines,
     cancel: input.cancel,
+    waitMs: input.wait_ms,
+    signal: extra?.signal,
+    onEvent: extra?.onEvent,
   });
 }
 

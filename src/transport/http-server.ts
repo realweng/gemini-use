@@ -57,6 +57,7 @@ function isAllowedHostHeader(
 }
 
 const MAX_MCP_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
+const DEFAULT_BODY_READ_TIMEOUT_MS = 30_000;
 
 class BodyReadError extends Error {
   constructor(
@@ -67,20 +68,45 @@ class BodyReadError extends Error {
   }
 }
 
-async function readJsonBody(
+export async function readJsonBody(
   req: IncomingMessage,
-  maxBytes = MAX_MCP_BODY_BYTES
+  maxBytes = MAX_MCP_BODY_BYTES,
+  timeoutMs = DEFAULT_BODY_READ_TIMEOUT_MS
 ): Promise<unknown> {
   const chunks: Buffer[] = [];
   let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new BodyReadError(413, "Payload Too Large");
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          req.destroy();
+        }, timeoutMs)
+      : null;
+  timer?.unref();
+
+  try {
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        throw new BodyReadError(413, "Payload Too Large");
+      }
+      chunks.push(buf);
     }
-    chunks.push(buf);
+  } catch (err) {
+    if (timedOut) {
+      throw new BodyReadError(408, "Request Timeout");
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+
+  if (timedOut) {
+    throw new BodyReadError(408, "Request Timeout");
+  }
+
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return undefined;
   try {
@@ -307,6 +333,9 @@ export async function startHttpDaemon(
       }
     }
   });
+
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 60_000;
 
   await new Promise<void>((resolve, reject) => {
     httpServer.once("error", reject);

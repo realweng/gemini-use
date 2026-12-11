@@ -35,6 +35,9 @@ import { handleSkillInspect, handleSkillRun } from "./skill.js";
 export interface ToolCallExtra {
   _meta?: { progressToken?: string | number };
   sendNotification?: unknown;
+  signal?: AbortSignal;
+  requestId?: string | number;
+  sessionId?: string;
 }
 
 export interface ToolAnnotations {
@@ -652,20 +655,27 @@ export function createToolRegistry(ctx: ToolRegistryContext): AnyToolDefinition[
         timeout_ms: z.number().int().positive().optional().describe("Timeout in ms for sync mode or HTTP calls."),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-      handler: (args, extra) => {
+      handler: async (args, extra) => {
+        const isSync = args.async === false;
         const progressToken = extra?._meta?.progressToken;
         const bridge =
-          progressToken !== undefined && typeof extra?.sendNotification === "function"
+          isSync && progressToken !== undefined && typeof extra?.sendNotification === "function"
             ? new ProgressBridge({
                 progressToken,
                 sendNotification: extra.sendNotification as SendProgressFn,
               })
             : null;
-        return handleAgentRunTool(
-          agentCtx,
-          args,
-          bridge ? (ev) => bridge.handleEvent(ev) : undefined
-        );
+        if (bridge) {
+          bridge.startHeartbeat(15_000);
+        }
+        try {
+          return await handleAgentRunTool(agentCtx, args, {
+            signal: extra?.signal,
+            onEvent: bridge ? (ev) => bridge.handleEvent(ev) : undefined,
+          });
+        } finally {
+          bridge?.stop();
+        }
       },
     }),
 
@@ -673,17 +683,49 @@ export function createToolRegistry(ctx: ToolRegistryContext): AnyToolDefinition[
       name: "agent_status",
       tier: "read",
       description:
-        "Inspect persisted agent task status, incremental JSONL logs, git status, or cancel a running task.",
-      briefSignature: "agent_status({ task_id?, offset_line?, tail_lines?, cancel? })",
+        "Inspect persisted agent task status, incremental JSONL logs, git status, optionally wait for completion (wait_ms), or cancel a running task.",
+      briefSignature: "agent_status({ task_id?, offset_line?, tail_lines?, cancel?, wait_ms? })",
       schema: {
         task_id: z.string().optional().describe("Task ID returned by agent_run. Omit to list recent tasks."),
         offset_line: z.number().int().min(0).optional().describe("0-based JSONL line cursor for incremental polling."),
         tail_lines: z.number().int().positive().optional().describe("Trailing JSONL lines to show (default 80)."),
         cancel: z.boolean().optional().describe("Set true to terminate a running task."),
+        wait_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(300_000)
+          .optional()
+          .describe("Wait up to N ms for completion with live progress (default 0; recommended 45000). Requires task_id; incompatible with cancel=true."),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
       effectiveTier: (args) => (args.cancel === true ? "write" : "read"),
-      handler: (args) => handleAgentStatusTool(agentCtx, args),
+      handler: async (args, extra) => {
+        const shouldWait = typeof args.wait_ms === "number" && args.wait_ms > 0;
+        const progressToken = extra?._meta?.progressToken;
+        const bridge =
+          shouldWait && progressToken !== undefined && typeof extra?.sendNotification === "function"
+            ? new ProgressBridge({
+                progressToken,
+                sendNotification: extra.sendNotification as SendProgressFn,
+              })
+            : null;
+        if (bridge) {
+          const label = args.task_id ?? "agent";
+          bridge.startHeartbeat(15_000, (elapsedMs) => {
+            const sec = Math.max(1, Math.round(elapsedMs / 1000));
+            return `Waiting on ${label} (${sec}s elapsed)...`;
+          });
+        }
+        try {
+          return await handleAgentStatusTool(agentCtx, args, {
+            signal: extra?.signal,
+            onEvent: bridge ? (ev) => bridge.handleEvent(ev) : undefined,
+          });
+        } finally {
+          bridge?.stop();
+        }
+      },
     }),
 
     defineTool({

@@ -7,6 +7,8 @@ runtime:
   maxConcurrentTasks: 4
   taskTtlHours: 72
   stateDir: "~/.gemini-use/state"
+  # Desktop notification (macOS / Linux / Windows / WSL2) when an unwatched background agent task finishes
+  notifyOnComplete: false
 
 # Transport & daemon defaults (remote Tailscale Funnel + OAuth 2.0 on 3847; local --bridge on 3848)
 transport:

@@ -2,9 +2,21 @@
 
 [English](./README.md) | **简体中文**
 
-**`gemini-use` 想做的事很直接，就是给 Gemini App（以及任何支持 MCP 的客户端）装上一副本地「义肢」。**
+**为官方 Gemini App 打造安全、合规的本地开发运行时 —— 0 反代、0 Hack、多平台、跨设备直连。**
 
-平时在 Gemini App 里写代码，经常要在多个零散的 MCP 服务之间来回切，或者每次新开对话都得重新授权文件夹。装上 `gemini-use` 之后，跨平台（macOS、Linux、Windows）的本地开发动作都收进同一个运行时里。它可以带路径守卫地读目录和搜代码、用两阶段原子方式一次改多个文件、维持跨命令的持久化终端、托管后台开发服务器、做不碰 stash 栈的 Git 快照和并行 Worktree、直接读取并执行本地 `~/.agents` 技能，也能把重活交给本地的 `agy`、Claude Code、Codex、Kimi、Aider、OpenCode 或 `t3code`，再顺手把其他下游 MCP 聚合进来。
+### 核心亮点与解决的痛点
+
+- **完全合规（0 反代 · 0 Hack Gemini App）**：严格基于 Gemini App 官方标准 **Custom MCP + OAuth 2.0** 协议与你自己的 Tailscale Funnel 接入，无第三方中转、无逆向注入、不违反 Google 政策。
+- **告别零散 MCP 与反复授权弹窗**：将本机开发闭环收进单一运行时——原子批量改文件（失败自动回滚）、持久化终端、后台开发服务器托管、不碰 stash 的 Git 检查点/并行 Worktree、本地 `~/.agents` 技能执行，以及多 Agent 调度（`agy`、Claude Code、Codex、Kimi、Aider、OpenCode、`t3code`）。
+- **多平台支持 & 跨设备使用**：原生支持 **macOS / Windows / Linux**；5 分钟一次性配对码绑定后，可在桌面端或任意其他设备上的 Gemini App 安全遥控本机开发环境。
+- **双模式兼容（不依赖 Magpie）**：支持在 **Magpie** 中一键沙盒托管，也支持独立 `git clone` 直接以 Stdio / HTTP Daemon / 独立系统服务运行。
+
+### 快速上手
+
+- **Magpie 插件（推荐）**：安装后打开 **Gemini Use** 页面 → 开启自动启动 → 点击**开启 5 分钟配对** → 在 Gemini App（`Customize → Connected Apps → + Custom`）填入 MCP URL 与 8 位配对码即可。
+- **独立部署（无需 Magpie）**：`git clone` → `npm install && npm run build` → 直接通过 Stdio（`node dist/index.js`）、本地守护进程（`--daemon`）或 Tailscale 远程模式（`node dist/index.js remote init && node dist/index.js oauth pair`）启动。
+
+---
 
 ## 架构与交互流程
 

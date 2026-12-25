@@ -29,7 +29,7 @@ const DEFAULT_SCOPE = "mcp:tools";
 const AUTH_REQUEST_TTL_MS = 5 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 60 * 1000;
 const MAX_PENDING_AUTH_REQUESTS = 32;
-const MAX_DCR_PER_WINDOW = 3;
+const MAX_DCR_PER_WINDOW = 10;
 const MAX_REDIRECT_URIS_PER_CLIENT = 10;
 const MAX_OAUTH_BODY_BYTES = 16 * 1024;
 const GOOGLE_OAUTH_REDIRECT_HOSTS = new Set([
@@ -160,6 +160,7 @@ export class OAuthProvider {
   private passcodeHash: string | null = null;
   private failedAttempts = 0;
   private registrationsUsed = 0;
+  private lastOAuthError: { route: string; status: number; error: string; at: number } | null = null;
 
   // Short-lived in-memory auth requests & codes
   private readonly pendingAuthRequests = new Map<string, PendingAuthRequest>();
@@ -219,6 +220,14 @@ export class OAuthProvider {
     };
   }
 
+  getLastOAuthError(): { route: string; status: number; error: string; at: number } | null {
+    return this.lastOAuthError;
+  }
+
+  private recordOAuthError(route: string, status: number, error: string): void {
+    this.lastOAuthError = { route, status, error, at: Date.now() };
+  }
+
   openPairingWindow(ttlSec = this.defaultPairingTtlSec): {
     passcode: string;
     expiresAt: number;
@@ -239,6 +248,7 @@ export class OAuthProvider {
     this.passcodeHash = sha256Hex(`${salt}:${normalizePasscode(passcode)}`);
     this.failedAttempts = 0;
     this.registrationsUsed = 0;
+    this.lastOAuthError = null;
 
     this.store.audit("pair_open", null, null, { ttlSec: clampedTtl });
     return {
@@ -405,6 +415,7 @@ export class OAuthProvider {
   private async handleRegister(req: IncomingMessage, res: ServerResponse): Promise<void> {
     this.refreshPairingState();
     if (this.pairingState === "LOCKED_OUT") {
+      this.recordOAuthError("/oauth/register", 429, "pairing_locked");
       sendOAuthJson(res, 429, {
         error: "temporarily_unavailable",
         error_description: "Pairing is temporarily locked out due to repeated failed attempts.",
@@ -412,6 +423,7 @@ export class OAuthProvider {
       return;
     }
     if (this.pairingState !== "OPEN") {
+      this.recordOAuthError("/oauth/register", 403, "pairing_window_closed");
       sendOAuthJson(res, 403, {
         error: "access_denied",
         error_description:
@@ -420,6 +432,7 @@ export class OAuthProvider {
       return;
     }
     if (this.registrationsUsed >= MAX_DCR_PER_WINDOW) {
+      this.recordOAuthError("/oauth/register", 429, "max_dcr_reached");
       sendOAuthJson(res, 429, {
         error: "too_many_requests",
         error_description: "Maximum dynamic registrations per pairing window reached.",
@@ -534,6 +547,7 @@ export class OAuthProvider {
     // 1. Validate client & redirect_uri BEFORE ever redirecting (prevents Open Redirect)
     const client = this.store.getClient(clientId);
     if (!client || client.revokedAt !== null) {
+      this.recordOAuthError("/oauth/authorize", 400, "unknown_or_revoked_client");
       sendOAuthHtml(res, 400, renderErrorPage("Invalid Client", "Unknown or revoked client_id."));
       return;
     }
@@ -732,6 +746,7 @@ export class OAuthProvider {
       consumed: false,
     });
 
+    this.lastOAuthError = null;
     this.store.audit("pair_success", pending.clientId, req.socket.remoteAddress ?? null);
     this.closePairingWindow();
 

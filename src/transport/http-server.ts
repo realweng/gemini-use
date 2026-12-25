@@ -188,17 +188,60 @@ export async function startHttpDaemon(
       const isDirectLocal =
         isLoopbackAddress(req.socket.remoteAddress) && !hasProxyHeaders(req) && !isPublicHost;
 
+      if (urlObj.pathname === "/health" && req.method === "OPTIONS" && isDirectLocal) {
+        res.writeHead(204, {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+          "Access-Control-Allow-Private-Network": "true",
+          "Cache-Control": "no-store",
+        });
+        res.end();
+        return;
+      }
+
       if (urlObj.pathname === "/health" && req.method === "GET") {
         // Minimize /health output for proxied/Funnel requests; keep full identity for direct local probes
         if (!isDirectLocal) {
           sendJson(res, 200, { ok: true });
           return;
         }
+        // Allow sandboxed local plugin pages (e.g. Magpie page.service iframe) to read non-secret local status
+        res.setHeader("Access-Control-Allow-Origin", "*");
+        res.setHeader("Access-Control-Allow-Private-Network", "true");
+        res.setHeader("Cache-Control", "no-store");
+        const pairingSnap = oauth ? oauth.getPairingSnapshot() : null;
+        const activeClients = oauth
+          ? oauth.store.listClients().filter((c) => c.revokedAt === null)
+          : [];
+        const activeTokenFamilies = activeClients.reduce(
+          (sum, c) => sum + (typeof c.activeFamilies === "number" ? c.activeFamilies : 0),
+          0
+        );
         sendJson(res, 200, {
           ok: true,
           name: core.config.serverName,
           version: core.config.serverVersion,
           authMode: oauth ? "oauth" : "none",
+          publicUrl: oauth ? oauth.publicUrl : null,
+          mcpUrl: oauth ? oauth.mcpResourceUrl : null,
+          pairing: pairingSnap
+            ? {
+                state: pairingSnap.state,
+                expiresAt: pairingSnap.expiresAt,
+                remainingSec:
+                  pairingSnap.state === "OPEN" && typeof pairingSnap.expiresAt === "number"
+                    ? Math.max(0, Math.ceil((pairingSnap.expiresAt - Date.now()) / 1000))
+                    : 0,
+              }
+            : null,
+          lastOAuthError: oauth ? oauth.getLastOAuthError() : null,
+          pairedClients: activeClients.length,
+          activeTokenFamilies,
+          clientNames: activeClients
+            .map((c) => c.clientName)
+            .filter((name): name is string => typeof name === "string" && name.trim().length > 0)
+            .slice(0, 5),
           toolExposure: core.permissionEngine.getToolExposure(),
           readOnlyMode: core.permissionEngine.isReadOnlyMode(),
           activeSessions: sessions.size,

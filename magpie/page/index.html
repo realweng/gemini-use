@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemini Use (Tailscale)</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="container">
+    <header class="hero">
+      <div class="hero-title-row">
+        <img src="icon.svg" alt="Gemini Use" class="hero-icon">
+        <div>
+          <h1 data-i18n="title">Gemini Use · Tailscale 远程接入</h1>
+          <p class="subtitle" data-i18n="subtitle">
+            默认通过 Magpie 沙盒托管运行 Tailscale Funnel + OAuth 2.0 远程服务，已支持原生钥匙串、SSH 与 Git 远端访问。
+          </p>
+        </div>
+      </div>
+      <div class="badge-row">
+        <span class="badge badge-accent" data-i18n="badgeMode">Magpie 沙盒默认托管</span>
+        <span class="badge" data-i18n="badgeOAuth">Tailscale Funnel + OAuth 2.0</span>
+        <span class="badge" data-i18n="badgeTools">5 个 CQRS / 运维工具</span>
+      </div>
+    </header>
+
+    <!-- Live Status Dashboard -->
+    <section class="card" id="panel-status">
+      <div class="card-head">
+        <h2 data-i18n="statusTitle">实时连接与配对状态</h2>
+        <div class="status-head-actions">
+          <span id="status-updated" class="save-status"></span>
+          <button type="button" class="copy-btn" id="btn-refresh-status" data-i18n="refreshBtn">刷新状态</button>
+        </div>
+      </div>
+
+      <div class="status-grid">
+        <div class="status-tile" id="status-service" data-state="unknown">
+          <div class="status-tile-label" data-i18n="tileServiceLabel">本地 OAuth 服务</div>
+          <div class="status-tile-value">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-text" id="status-service-text" data-i18n="statusChecking">检测中…</span>
+          </div>
+          <div class="status-tile-meta" id="status-service-meta"></div>
+        </div>
+
+        <div class="status-tile" id="status-oauth" data-state="unknown">
+          <div class="status-tile-label" data-i18n="tileOAuthLabel">Gemini App OAuth 授权</div>
+          <div class="status-tile-value">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-text" id="status-oauth-text" data-i18n="statusChecking">检测中…</span>
+          </div>
+          <div class="status-tile-meta" id="status-oauth-meta"></div>
+        </div>
+
+        <div class="status-tile" id="status-pairing" data-state="unknown">
+          <div class="status-tile-label" data-i18n="tilePairingLabel">配对窗口状态</div>
+          <div class="status-tile-value">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-text" id="status-pairing-text" data-i18n="statusChecking">检测中…</span>
+          </div>
+          <div class="status-tile-meta" id="status-pairing-meta"></div>
+        </div>
+
+        <div class="status-tile" id="status-mcp" data-state="unknown">
+          <div class="status-tile-label" data-i18n="tileMcpLabel">MCP 接入与会话状态</div>
+          <div class="status-tile-value">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="status-text" id="status-mcp-text" data-i18n="statusChecking">检测中…</span>
+          </div>
+          <div class="status-tile-meta" id="status-mcp-meta"></div>
+        </div>
+      </div>
+
+      <div class="mcp-url-row hidden" id="live-mcp-row">
+        <span class="mcp-url-label" data-i18n="liveMcpUrlLabel">MCP 接入地址</span>
+        <code id="live-mcp-url"></code>
+        <button type="button" class="copy-btn" data-target="live-mcp-url" data-i18n="copy">复制</button>
+      </div>
+    </section>
+
+    <!-- Primary: Magpie Sandbox Managed Control -->
+    <section class="card" id="panel-managed">
+      <div class="card-head">
+        <h2 data-i18n="managedCtrlTitle">Magpie 沙盒托管控制</h2>
+        <span id="save-status" class="save-status"></span>
+      </div>
+
+      <div class="callout callout-warn hidden" id="manual-mode-banner">
+        <div class="callout-title" data-i18n="manualActiveNotice">
+          当前已切换为「手动命令行独立服务」模式；点击下方「开启配对」或取消底部手动模式开关可恢复默认沙盒托管。
+        </div>
+      </div>
+
+      <div class="action-row">
+        <label class="switch-row">
+          <input type="checkbox" id="opt-autostart">
+          <div>
+            <div class="switch-title" data-i18n="autoStartLabel">随 Magpie 自动启动 Tailscale + OAuth 服务</div>
+            <div class="hint-sm" data-i18n="autoStartHint">
+              开启后，插件宿主会先检测 Tailscale 与本地 OAuth 服务（未安装 Tailscale 时自动打开浏览器安装向导；已有健康服务则直接复用，否则自动拉起）。
+            </div>
+          </div>
+        </label>
+      </div>
+
+      <div class="action-row">
+        <button type="button" class="primary-btn" id="btn-pair-now" data-i18n="pairBtn">
+          开启 5 分钟配对（打开浏览器复制 URL &amp; 配对码）
+        </button>
+        <button type="button" class="danger-btn" id="btn-revoke-pair" data-i18n="revokePairBtn">
+          一键取消旧认证并重新配对
+        </button>
+        <button type="button" class="ghost-danger-btn" id="btn-revoke-only" data-i18n="revokeOnlyBtn">
+          仅取消全部 OAuth 认证
+        </button>
+      </div>
+      <p id="pair-feedback" class="hint-sm"></p>
+
+      <div class="opts-grid opts-section">
+        <label class="field">
+          <span data-i18n="optFunnelPort">Tailscale Funnel 外部端口</span>
+          <select id="opt-funnel-port">
+            <option value="443">443 (推荐)</option>
+            <option value="8443">8443</option>
+            <option value="10000">10000</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-i18n="optRemotePort">本地 OAuth 守护端口</span>
+          <input type="number" id="opt-remote-port" min="1024" max="65535" step="1">
+        </label>
+
+        <label class="field field-toggle">
+          <input type="checkbox" id="opt-readonly">
+          <span data-i18n="optReadOnly">插件宿主只读保护（禁止 write 工具）</span>
+        </label>
+      </div>
+
+      <details class="ts-install-box" id="ts-install-box">
+        <summary data-i18n="tsInstallSummary">尚未安装 Tailscale？展开查看安装命令（未安装时点击开关也会自动弹出浏览器向导）</summary>
+        <p class="hint-sm" data-i18n="tsInstallHint">
+          本插件仅支持 Tailscale Funnel + OAuth 2.0 安全远程模式。请先安装并登录 Tailscale，且在控制台 DNS 页面开启 MagicDNS 与 HTTPS：
+        </p>
+        <div class="cmd-box">
+          <pre><code id="cmd-ts-install"></code></pre>
+          <button type="button" class="copy-btn" data-target="cmd-ts-install" data-i18n="copy">复制</button>
+        </div>
+      </details>
+
+      <div class="callout callout-info managed-note">
+        <div class="callout-title" data-i18n="managedNoteTitle">沙盒托管运行说明</div>
+        <ul class="checklist">
+          <li data-i18n="managedNote1">已验证 Magpie 沙盒可直接访问 macOS 登录钥匙串、SSH 代理（~/.ssh 与 ssh-agent）以及内外网 Git 仓库，日常开发默认使用此模式即可。</li>
+          <li data-i18n="managedNote2">托管拉起的服务生命周期随 Magpie 启停（若本机已有独立 OS 服务在运行则自动复用且不受退出影响）。</li>
+          <li data-i18n="managedNote3">8 位一次性配对码不在页面常驻显示，点击配对后会通过浏览器向导与系统桌面通知安全展示。</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2 data-i18n="toolsTitle">已暴露给 Magpie Agent 的工具（/mcp/magpie/tools）</h2>
+      <p class="hint" data-i18n="toolsHint">
+        在「资源库 → MCP → gemini-use」中勾选目标 Agent 后即可在对话中直接触发以下工具：
+      </p>
+      <ul class="tool-list">
+        <li><code>remote_status</code> — <span data-i18n="toolStatus">检查 Tailscale Funnel、OAuth 守护进程与配对状态（始终可调用）。</span></li>
+        <li><code>oauth_pair</code> — <span data-i18n="toolPair">开启一次性 OAuth 配对窗口并返回 MCP URL 与配对码。</span></li>
+        <li><code>oauth_revoke</code> — <span data-i18n="toolRevoke">一键吊销全部旧 OAuth 令牌并可选立即重开新配对窗口。</span></li>
+        <li><code>read</code> — <span data-i18n="toolRead">Tailscale 守卫的只读入口（fs_read / repo_gather / git_inspect / describe 等）。</span></li>
+        <li><code>write</code> — <span data-i18n="toolWrite">Tailscale 守卫的写入/执行入口（fs_batch_edit / shell_exec / agent_run 等，受只读开关约束）。</span></li>
+      </ul>
+    </section>
+
+    <!-- Advanced Foldout: Optional Manual CLI Standalone OS Service -->
+    <details class="card manual-foldout" id="panel-manual">
+      <summary class="manual-summary">
+        <span data-i18n="manualFoldSummary">高级：手动命令行独立系统服务（退出 Magpie 后仍全天候在线）</span>
+      </summary>
+
+      <div class="manual-body">
+        <div class="action-row">
+          <label class="switch-row">
+            <input type="checkbox" id="opt-manual-mode">
+            <div>
+              <div class="switch-title" data-i18n="manualModeLabel">改由手动命令行管理（禁用 Magpie 自动拉起）</div>
+              <div class="hint-sm" data-i18n="manualModeHint">
+                仅在你想自行通过 LaunchAgent / systemd / Task Scheduler 独立托管后台进程时开启；关闭后恢复默认 Magpie 沙盒托管。
+              </div>
+            </div>
+          </label>
+        </div>
+
+        <div class="card-head">
+          <h3 data-i18n="manualCmdTitle">独立系统服务常用命令</h3>
+          <div class="platform-tabs" role="tablist">
+            <button type="button" class="tab active" data-platform="unix">macOS / Linux</button>
+            <button type="button" class="tab" data-platform="windows">Windows (PowerShell)</button>
+          </div>
+        </div>
+
+        <div class="step-block">
+          <h3 data-i18n="step2Title">初始化 Tailscale Funnel + OAuth 独立服务</h3>
+          <p class="hint" data-i18n="step2Hint">
+            先启动本地 OAuth 2.0 后台服务并校验 401 鉴权，确认无误后再开启 Tailscale Funnel（Fail-Closed）。
+          </p>
+          <div class="cmd-box">
+            <pre><code id="cmd-init"></code></pre>
+            <button type="button" class="copy-btn" data-target="cmd-init" data-i18n="copy">复制</button>
+          </div>
+        </div>
+
+        <div class="step-block">
+          <h3 data-i18n="step3Title">开启 5 分钟配对窗口</h3>
+          <p class="hint" data-i18n="step3Hint">
+            在 Gemini Desktop 的 Customize → Connected Apps → + Custom 中粘贴 https://&lt;device&gt;.&lt;tailnet&gt;.ts.net/mcp，并输入终端输出的 8 位一次性配对码。
+          </p>
+          <div class="cmd-box">
+            <pre><code id="cmd-pair"></code></pre>
+            <button type="button" class="copy-btn" data-target="cmd-pair" data-i18n="copy">复制</button>
+          </div>
+        </div>
+
+        <div class="step-block">
+          <h3 data-i18n="step4Title">日常自检、只读冻结与停用</h3>
+          <div class="cmd-box">
+            <pre><code id="cmd-ops"></code></pre>
+            <button type="button" class="copy-btn" data-target="cmd-ops" data-i18n="copy">复制</button>
+          </div>
+        </div>
+      </div>
+    </details>
+  </main>
+</body>
+</html>

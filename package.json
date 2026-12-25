@@ -1,6 +1,6 @@
 {
   "name": "gemini-use",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "license": "MIT",
   "description": "The local prosthetic body for Gemini App — cross-platform MCP runtime for standalone local coding agent loops (atomic FS, stateful shell, background dev servers, Git checkpoints/worktrees, executable ~/.agents skills, multi-agent orchestration & MCP proxy)",
   "type": "module",
@@ -8,8 +8,44 @@
     "node": ">=22.13.0"
   },
   "main": "dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./server": "./src/magpie/plugin.ts"
+  },
   "bin": {
     "gemini-use": "dist/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "gemini",
+    "tailscale",
+    "oauth",
+    "magpie",
+    "magpie-plugin"
+  ],
+  "magpie": {
+    "name": "Gemini Use",
+    "icon": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'><rect width='64' height='64' rx='16' fill='%230F172A'/><path d='M32 10L37.4 26.6L54 32L37.4 37.4L32 54L26.6 37.4L10 32L26.6 26.6L32 10Z' fill='%2338BDF8'/><circle cx='32' cy='32' r='5' fill='%230F172A'/></svg>",
+    "summary": {
+      "en": "Official MCP + OAuth 2.0 local dev runtime for Gemini App. Zero proxy, zero hack, policy-compliant; macOS/Windows/Linux & cross-device via Tailscale Funnel.",
+      "zh": "基于官方 MCP + OAuth 2.0 的本地开发运行时：0 反代 0 Hack、完全合规，支持 macOS/Windows/Linux 与跨设备通过 Tailscale 安全直连本机。"
+    },
+    "options": {
+      "launchMode": "managed",
+      "autoStart": false,
+      "funnelPort": 443,
+      "remotePort": 3847,
+      "readOnlyMode": false
+    },
+    "page": {
+      "title": "Gemini Use",
+      "titles": {
+        "zh": "Gemini Use"
+      },
+      "file": "magpie/page/index.html",
+      "icon": "magpie/page/icon.svg",
+      "service": "http://127.0.0.1:3847"
+    }
   },
   "scripts": {
     "build": "tsc",

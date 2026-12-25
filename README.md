@@ -2,9 +2,21 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**`gemini-use` gives Gemini App (and any MCP-compatible client) a local prosthetic body.**
+**Give official Gemini App a secure, local coding runtime — no proxies, no hacks, cross-platform & cross-device.**
 
-If you write code with Gemini App every day, you probably end up stitching together half a dozen MCP servers or re-approving the same folders on every new chat. `gemini-use` puts the whole local coding loop into one cross-platform runtime (macOS, Linux, Windows). You get realpath-guarded file and tree inspection, two-phase atomic multi-file edits with LIFO rollback, persistent stateful shells, managed background dev servers, zero-stash Git checkpoints and parallel worktrees, executable local `~/.agents` skills, multi-agent CLI/HTTP/ACP delegation (`agy`, Claude Code, Codex, Kimi, Aider, OpenCode, `t3code`), and downstream MCP proxying.
+### Why `gemini-use`?
+
+- **100% Policy-Compliant (Zero Proxy · Zero Hack)**: Connects through Gemini App's official **Custom MCP + OAuth 2.0** protocol over your own Tailscale Funnel. No reverse proxies, no client patching, no third-party relay servers, and no account risk.
+- **Solves Real Local Dev Pain Points**: Replaces a tangle of fragmented MCP servers and endless folder/tool approval popups with one unified runtime — atomic multi-file edits with rollback, persistent shell, background dev servers, zero-stash Git checkpoints/worktrees, local `~/.agents` skills, and multi-agent delegation (`agy`, Claude Code, Codex, Kimi, Aider, OpenCode, `t3code`).
+- **Cross-Platform & Cross-Device**: Runs natively on **macOS, Windows, and Linux**. Pair once with a 5-minute one-time passcode and securely control your dev machine from Gemini Desktop, web, or another device.
+- **Works With or Without Magpie**: One-click sandboxed setup inside **Magpie**, or standalone `git clone` for direct CLI / Stdio / HTTP Daemon use.
+
+### Quick Start
+
+- **Via Magpie (Recommended)**: Install the plugin → open the **Gemini Use** page → toggle auto-start → click **Open 5-Min Pairing** → paste the MCP URL & 8-char passcode in Gemini App (`Customize → Connected Apps → + Custom`).
+- **Standalone (No Magpie required)**: `git clone` → `npm install && npm run build` → run via Stdio (`node dist/index.js`), local daemon (`--daemon`), or remote Tailscale OAuth (`node dist/index.js remote init && node dist/index.js oauth pair`).
+
+---
 
 ## Architecture & Flows
 

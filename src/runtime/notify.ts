@@ -180,27 +180,18 @@ export function buildNotificationCommand(
   return null;
 }
 
-export function sendTaskCompletionNotification(
-  input: TaskNotificationInput,
+export function sendDesktopNotification(
+  rawPayload: NotificationPayload,
   deps: NotifyDeps = {}
 ): void {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
   const existsSyncFn = deps.existsSyncFn ?? fs.existsSync;
 
-  const elapsedSec = Math.max(0, Math.round(input.elapsedMs / 1000));
   const payload: NotificationPayload = {
-    title: sanitizeNotificationText(`gemini-use: ${input.providerId}`, 80),
-    subtitle: sanitizeNotificationText(
-      `${input.taskId} (${input.status}, ${elapsedSec}s)`,
-      80
-    ),
-    body: sanitizeNotificationText(
-      input.summary && input.summary.trim().length > 0
-        ? input.summary
-        : `Agent task ${input.taskId} ${input.status} in ${elapsedSec}s.`,
-      200
-    ),
+    title: sanitizeNotificationText(rawPayload.title, 80),
+    subtitle: sanitizeNotificationText(rawPayload.subtitle, 80),
+    body: sanitizeNotificationText(rawPayload.body, 200),
   };
 
   const cmd = buildNotificationCommand(payload, platform, env, existsSyncFn);
@@ -237,6 +228,24 @@ export function sendTaskCompletionNotification(
     child.once?.("exit", clearKillTimer);
     child.once?.("error", clearKillTimer);
   } catch {
-    // Fire-and-forget: never allow notification failure to disrupt task completion
+    // Fire-and-forget: never allow notification failure to disrupt caller
   }
+}
+
+export function sendTaskCompletionNotification(
+  input: TaskNotificationInput,
+  deps: NotifyDeps = {}
+): void {
+  const elapsedSec = Math.max(0, Math.round(input.elapsedMs / 1000));
+  sendDesktopNotification(
+    {
+      title: `gemini-use: ${input.providerId}`,
+      subtitle: `${input.taskId} (${input.status}, ${elapsedSec}s)`,
+      body:
+        input.summary && input.summary.trim().length > 0
+          ? input.summary
+          : `Agent task ${input.taskId} ${input.status} in ${elapsedSec}s.`,
+    },
+    deps
+  );
 }

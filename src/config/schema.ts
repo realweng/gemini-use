@@ -100,7 +100,7 @@ export const ProcessesConfigSchema = z.object({
 
 export const MIN_PORT = 1024;
 export const MAX_PORT = 65535;
-export const SERVER_VERSION = "0.10.1";
+export const SERVER_VERSION = "0.11.0";
 
 export const TransportConfigSchema = z
   .object({

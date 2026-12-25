@@ -1,0 +1,518 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { GlobalConfig } from "../config/schema.js";
+import { sendDesktopNotification, type NotificationPayload } from "../runtime/notify.js";
+import { createRuntimeCore } from "../server.js";
+import { startHttpDaemon } from "../transport/http-server.js";
+import { hardenPermissions } from "../transport/oauth-crypto.js";
+import { OAuthProvider } from "../transport/oauth-provider.js";
+import { loadRemoteConfig, saveRemoteConfig } from "../transport/service-manager.js";
+import {
+  detectTailscaleFunnel,
+  enableTailscaleFunnel,
+  formatTailscalePublicUrl,
+} from "../transport/tailscale.js";
+import {
+  classifyTailscaleIssue,
+  clearPairingGuideFile,
+  openPairingGuideInBrowser,
+  openTailscaleSetupGuideInBrowser,
+  type BrowserGuideDeps,
+} from "./browser-guide.js";
+import {
+  clearTailscaleGuardCache,
+  openTailscalePairing,
+  revokeTailscaleOAuth,
+  verifyTailscaleRemoteReady,
+  type TailscaleGuardDeps,
+} from "./tailscale-guard.js";
+
+export interface ManagedReconcileResult {
+  action: "noop" | "stopped" | "reused" | "started" | "approval_required" | "failed";
+  mcpUrl?: string;
+  approvalUrl?: string;
+  reason?: string;
+}
+
+export interface ManagedServiceDeps {
+  guardDeps?: TailscaleGuardDeps;
+  browserDeps?: BrowserGuideDeps;
+  notify?: (payload: NotificationPayload) => void;
+  now?: () => number;
+  openPairing?: (stateDir: string, ttlSec?: number) => Promise<Record<string, unknown>>;
+  revokeOAuth?: (
+    stateDir: string,
+    opts: { reopenPairing?: boolean; ttlSec?: number }
+  ) => Promise<Record<string, unknown>>;
+}
+
+interface OwnedDaemonState {
+  daemon: Awaited<ReturnType<typeof startHttpDaemon>>;
+  oauth: OAuthProvider;
+  port: number;
+  funnelPort: number;
+  shutdownCore: () => Promise<void>;
+}
+
+const PAIR_TRIGGER_FRESH_WINDOW_MS = 60_000;
+const TRIGGER_LOCK_TTL_MS = 5 * 60_000;
+
+let ownedDaemon: OwnedDaemonState | null = null;
+let lastHandledPairTriggerAt = 0;
+let lastHandledRevokeTriggerAt = 0;
+let exitHookRegistered = false;
+
+export function resetManagedServiceTestState(): void {
+  lastHandledPairTriggerAt = 0;
+  lastHandledRevokeTriggerAt = 0;
+}
+
+/**
+ * OS-atomic cross-process deduplication so Magpie plugin host restarts or
+ * duplicate module reloads never fire the same pair/revoke trigger twice.
+ */
+function claimManagedTrigger(
+  stateDir: string,
+  kind: "pair" | "revoke",
+  triggerAt: number
+): boolean {
+  const runDir = path.join(stateDir, "run");
+  try {
+    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    hardenPermissions(runDir, true);
+    const cutoff = Date.now() - TRIGGER_LOCK_TTL_MS;
+    for (const entry of fs.readdirSync(runDir)) {
+      if (!entry.startsWith("magpie-trigger-") || !entry.endsWith(".lock")) continue;
+      const fullPath = path.join(runDir, entry);
+      try {
+        const st = fs.statSync(fullPath);
+        if (st.mtimeMs < cutoff) fs.rmSync(fullPath, { force: true });
+      } catch {
+        // ignore concurrent cleanup race
+      }
+    }
+    const lockPath = path.join(runDir, `magpie-trigger-${kind}-${Math.trunc(triggerAt)}.lock`);
+    fs.writeFileSync(lockPath, String(Date.now()), { encoding: "utf8", flag: "wx", mode: 0o600 });
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+      return false;
+    }
+    return true;
+  }
+}
+
+async function stopOwnedDaemon(): Promise<boolean> {
+  if (!ownedDaemon) return false;
+  const current = ownedDaemon;
+  ownedDaemon = null;
+  await current.daemon.close().catch(() => {});
+  try {
+    current.oauth.close();
+  } catch {
+    // ignore
+  }
+  await current.shutdownCore().catch(() => {});
+  clearTailscaleGuardCache();
+  return true;
+}
+
+function registerExitCleanup(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  const cleanup = () => {
+    void stopOwnedDaemon();
+  };
+  process.once("SIGTERM", cleanup);
+  process.once("SIGINT", cleanup);
+  process.once("beforeExit", cleanup);
+}
+
+export async function reconcileManagedTailscaleService(params: {
+  config: GlobalConfig;
+  stateDir: string;
+  launchMode: "managed" | "manual";
+  autoStart: boolean;
+  remotePort: number;
+  funnelPort: number;
+  readOnlyMode: boolean;
+  deps?: ManagedServiceDeps;
+}): Promise<ManagedReconcileResult> {
+  const notify = params.deps?.notify ?? ((p) => sendDesktopNotification(p));
+
+  if (params.launchMode !== "managed" || !params.autoStart) {
+    const stopped = await stopOwnedDaemon();
+    return { action: stopped ? "stopped" : "noop" };
+  }
+
+  // 1. Reuse existing healthy Tailscale + OAuth daemon (e.g. external LaunchAgent or already-owned daemon)
+  const currentGuard = await verifyTailscaleRemoteReady(params.stateDir, {
+    forceRefresh: true,
+    deps: params.deps?.guardDeps,
+  });
+  if (currentGuard.ready && currentGuard.port === params.remotePort && currentGuard.funnelPort === params.funnelPort) {
+    return { action: "reused", mcpUrl: currentGuard.mcpUrl };
+  }
+
+  // If options changed port while we own an old daemon, stop the old one first
+  if (ownedDaemon && (ownedDaemon.port !== params.remotePort || ownedDaemon.funnelPort !== params.funnelPort)) {
+    await stopOwnedDaemon();
+  }
+
+  // 2. Inspect Tailscale node & Funnel readiness (strictly Tailscale-only)
+  const existingRemote = loadRemoteConfig(params.stateDir);
+  const detection = await detectTailscaleFunnel(
+    params.remotePort,
+    params.funnelPort,
+    existingRemote?.tailscaleBin
+  );
+
+  if (!detection.binaryPath || !detection.node?.running || !detection.node.dnsName) {
+    const reason =
+      detection.diagnostics.join(" ") ||
+      "Tailscale is not installed, signed in, or MagicDNS/HTTPS is disabled.";
+    const issue = classifyTailscaleIssue({
+      binaryPath: detection.binaryPath,
+      hasNode: Boolean(detection.node),
+      nodeRunning: detection.node?.running,
+      magicDnsEnabled: detection.node?.magicDnsEnabled,
+      dnsName: detection.node?.dnsName,
+      funnelCapable: detection.node?.funnelCapable,
+      diagnostics: detection.diagnostics,
+    });
+    openTailscaleSetupGuideInBrowser(
+      params.stateDir,
+      { issue, summary: reason, diagnostics: detection.diagnostics },
+      params.deps?.browserDeps
+    );
+    notify({
+      title: "Gemini Use (Magpie)",
+      subtitle: issue === "not_installed" ? "未安装 Tailscale（已打开安装向导）" : "Tailscale 未就绪（已打开配置向导）",
+      body: reason,
+    });
+    return { action: "failed", reason };
+  }
+
+  if (detection.funnel?.conflictTarget) {
+    const reason = detection.diagnostics.join(" ");
+    openTailscaleSetupGuideInBrowser(
+      params.stateDir,
+      { issue: "port_conflict", summary: reason, diagnostics: detection.diagnostics },
+      params.deps?.browserDeps
+    );
+    notify({
+      title: "Gemini Use (Magpie)",
+      subtitle: "Tailscale Funnel 端口冲突（已打开排查向导）",
+      body: reason,
+    });
+    return { action: "failed", reason };
+  }
+
+  const publicUrl = formatTailscalePublicUrl(detection.node.dnsName, params.funnelPort);
+
+  // 3. Start an owned OAuth 2.0 HTTP daemon on loopback BEFORE enabling Funnel (Fail-Closed)
+  if (!ownedDaemon) {
+    const runtimeConfig: GlobalConfig = {
+      ...params.config,
+      permissions: {
+        ...params.config.permissions,
+        readOnlyMode: params.config.permissions.readOnlyMode || params.readOnlyMode,
+      },
+    };
+    const core = createRuntimeCore(runtimeConfig, { isDaemonMode: true });
+    await core.taskManager.init();
+    await core.processRegistry.init();
+    await core.mcpProxy.connectAll();
+
+    const shutdownCore = async () => {
+      await core.mcpProxy.closeAll().catch(() => {});
+      await core.processRegistry.shutdown().catch(() => {});
+      await core.taskManager.shutdown().catch(() => {});
+    };
+
+    let closeFamilyRef: ((familyId: string) => void) | undefined;
+    let closeAllRef: (() => void) | undefined;
+
+    const oauth = new OAuthProvider({
+      publicUrl,
+      stateDir: params.stateDir,
+      onFamilyRevoked: (fam) => closeFamilyRef?.(fam),
+      onAllRevoked: () => closeAllRef?.(),
+    });
+
+    try {
+      const daemon = await startHttpDaemon(core, {
+        host: "127.0.0.1",
+        port: params.remotePort,
+        oauth,
+        stateDir: params.stateDir,
+      });
+      closeFamilyRef = daemon.closeFamilySessions;
+      closeAllRef = daemon.closeAllOAuthSessions;
+      ownedDaemon = {
+        daemon,
+        oauth,
+        port: params.remotePort,
+        funnelPort: params.funnelPort,
+        shutdownCore,
+      };
+      registerExitCleanup();
+    } catch (err) {
+      oauth.close();
+      await shutdownCore();
+      const reason = `Failed to start OAuth daemon on 127.0.0.1:${params.remotePort}: ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      notify({
+        title: "Gemini Use (Magpie)",
+        subtitle: "OAuth 服务启动失败",
+        body: reason,
+      });
+      return { action: "failed", reason };
+    }
+  }
+
+  // 4. Enable Tailscale Funnel LAST after OAuth daemon is bound on loopback
+  const tsRes = await enableTailscaleFunnel(
+    params.remotePort,
+    params.funnelPort,
+    detection.binaryPath
+  );
+  if (!tsRes.ok || !tsRes.publicUrl) {
+    if (tsRes.approvalUrl) {
+      saveRemoteConfig(params.stateDir, {
+        publicUrl: tsRes.publicUrl ?? publicUrl,
+        host: "127.0.0.1",
+        port: params.remotePort,
+        funnelPort: params.funnelPort,
+        mode: "tailscale",
+        tailscaleBin: tsRes.binaryPath ?? detection.binaryPath,
+        updatedAt: new Date().toISOString(),
+      });
+      openTailscaleSetupGuideInBrowser(
+        params.stateDir,
+        {
+          issue: "approval_required",
+          summary: tsRes.message,
+          diagnostics: [tsRes.message],
+          approvalUrl: tsRes.approvalUrl,
+        },
+        params.deps?.browserDeps
+      );
+      notify({
+        title: "Gemini Use (Magpie)",
+        subtitle: "需要一次性 Tailscale Funnel 审批（已打开浏览器）",
+        body: `请在浏览器完成授权后重试：${tsRes.approvalUrl}`,
+      });
+      return {
+        action: "approval_required",
+        approvalUrl: tsRes.approvalUrl,
+        reason: tsRes.message,
+      };
+    }
+
+    await stopOwnedDaemon();
+    notify({
+      title: "Gemini Use (Magpie)",
+      subtitle: "Tailscale Funnel 开启失败",
+      body: tsRes.message,
+    });
+    return { action: "failed", reason: tsRes.message };
+  }
+
+  saveRemoteConfig(params.stateDir, {
+    publicUrl: tsRes.publicUrl,
+    host: "127.0.0.1",
+    port: params.remotePort,
+    funnelPort: params.funnelPort,
+    mode: "tailscale",
+    tailscaleBin: tsRes.binaryPath ?? detection.binaryPath,
+    updatedAt: new Date().toISOString(),
+  });
+  clearTailscaleGuardCache();
+
+  const mcpUrl = `${tsRes.publicUrl.replace(/\/+$/, "")}/mcp`;
+  notify({
+    title: "Gemini Use (Magpie)",
+    subtitle: "Tailscale + OAuth 服务已就绪",
+    body: `MCP URL: ${mcpUrl}`,
+  });
+
+  return { action: "started", mcpUrl };
+}
+
+export async function handleManagedPairTrigger(params: {
+  stateDir: string;
+  pairTriggerAt?: number;
+  deps?: ManagedServiceDeps;
+}): Promise<{ triggered: boolean; ok?: boolean; mcpUrl?: string; passcode?: string; reason?: string }> {
+  const triggerAt = params.pairTriggerAt;
+  if (typeof triggerAt !== "number" || !Number.isFinite(triggerAt) || triggerAt <= 0) {
+    return { triggered: false };
+  }
+  if (triggerAt <= lastHandledPairTriggerAt) {
+    return { triggered: false };
+  }
+  const now = params.deps?.now ? params.deps.now() : Date.now();
+  if (now - triggerAt > PAIR_TRIGGER_FRESH_WINDOW_MS) {
+    lastHandledPairTriggerAt = triggerAt;
+    return { triggered: false, reason: "stale_trigger_ignored" };
+  }
+
+  if (!claimManagedTrigger(params.stateDir, "pair", triggerAt)) {
+    lastHandledPairTriggerAt = triggerAt;
+    return { triggered: false, reason: "already_handled" };
+  }
+
+  lastHandledPairTriggerAt = triggerAt;
+  const notify = params.deps?.notify ?? ((p) => sendDesktopNotification(p));
+  const openPair =
+    params.deps?.openPairing ??
+    ((sd, ttl) => openTailscalePairing(sd, ttl, { deps: params.deps?.guardDeps }));
+
+  try {
+    const res = await openPair(params.stateDir, 300);
+    if (res.ok === true && typeof res.passcode === "string" && typeof res.mcpUrl === "string") {
+      const expiresInSec = typeof res.expiresInSec === "number" ? res.expiresInSec : 300;
+      const guide = openPairingGuideInBrowser(
+        params.stateDir,
+        { mcpUrl: res.mcpUrl, passcode: res.passcode, expiresInSec },
+        params.deps?.browserDeps
+      );
+      notify({
+        title: "Gemini Use OAuth 配对已就绪 (已打开浏览器)",
+        subtitle: `配对码: ${res.passcode}${guide.copiedToClipboard ? " · URL已复制" : ""}`,
+        body: `MCP URL: ${res.mcpUrl}`,
+      });
+      return {
+        triggered: true,
+        ok: true,
+        mcpUrl: res.mcpUrl,
+        passcode: res.passcode,
+      };
+    }
+
+    const msg = typeof res.message === "string" ? res.message : "Tailscale OAuth daemon is not ready.";
+    notify({
+      title: "Gemini Use 配对未就绪",
+      subtitle: "请先确认已安装并启用 Tailscale + OAuth 服务",
+      body: msg,
+    });
+    return { triggered: true, ok: false, reason: msg };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    notify({
+      title: "Gemini Use 配对失败",
+      subtitle: "无法连接本地 OAuth Admin IPC",
+      body: msg,
+    });
+    return { triggered: true, ok: false, reason: msg };
+  }
+}
+
+export async function handleManagedRevokeTrigger(params: {
+  stateDir: string;
+  revokeTriggerAt?: number;
+  revokeReopenPair?: boolean;
+  deps?: ManagedServiceDeps;
+}): Promise<{
+  triggered: boolean;
+  ok?: boolean;
+  reopenedPairing?: boolean;
+  revokedTokens?: number;
+  revokedClients?: number;
+  mcpUrl?: string;
+  passcode?: string;
+  reason?: string;
+}> {
+  const triggerAt = params.revokeTriggerAt;
+  if (typeof triggerAt !== "number" || !Number.isFinite(triggerAt) || triggerAt <= 0) {
+    return { triggered: false };
+  }
+  if (triggerAt <= lastHandledRevokeTriggerAt) {
+    return { triggered: false };
+  }
+  const now = params.deps?.now ? params.deps.now() : Date.now();
+  if (now - triggerAt > PAIR_TRIGGER_FRESH_WINDOW_MS) {
+    lastHandledRevokeTriggerAt = triggerAt;
+    return { triggered: false, reason: "stale_trigger_ignored" };
+  }
+
+  if (!claimManagedTrigger(params.stateDir, "revoke", triggerAt)) {
+    lastHandledRevokeTriggerAt = triggerAt;
+    return { triggered: false, reason: "already_handled" };
+  }
+
+  lastHandledRevokeTriggerAt = triggerAt;
+  const notify = params.deps?.notify ?? ((p) => sendDesktopNotification(p));
+  const reopenPairing = params.revokeReopenPair === true;
+  const doRevoke =
+    params.deps?.revokeOAuth ??
+    ((sd, opts) => revokeTailscaleOAuth(sd, { ...opts, deps: params.deps?.guardDeps }));
+
+  try {
+    const res = await doRevoke(params.stateDir, { reopenPairing, ttlSec: 300 });
+    if (res.ok === true) {
+      const revokedTokens = typeof res.revokedTokens === "number" ? res.revokedTokens : 0;
+      const revokedClients = typeof res.revokedClients === "number" ? res.revokedClients : 0;
+      if (reopenPairing && typeof res.passcode === "string" && typeof res.mcpUrl === "string") {
+        const expiresInSec = typeof res.expiresInSec === "number" ? res.expiresInSec : 300;
+        const guide = openPairingGuideInBrowser(
+          params.stateDir,
+          {
+            mcpUrl: res.mcpUrl,
+            passcode: res.passcode,
+            expiresInSec,
+            revokedPrevious: true,
+            revokedTokens,
+            revokedClients,
+          },
+          params.deps?.browserDeps
+        );
+        notify({
+          title: "Gemini Use 已重置认证 (已打开浏览器配对页)",
+          subtitle: `新配对码: ${res.passcode}${guide.copiedToClipboard ? " · URL已复制" : ""}`,
+          body: `请到 Gemini Desktop 重新连接: ${res.mcpUrl}`,
+        });
+        return {
+          triggered: true,
+          ok: true,
+          reopenedPairing: true,
+          revokedTokens,
+          revokedClients,
+          mcpUrl: res.mcpUrl,
+          passcode: res.passcode,
+        };
+      }
+      clearPairingGuideFile(params.stateDir);
+      notify({
+        title: "Gemini Use 已取消全部 OAuth 认证",
+        subtitle: `已吊销 ${revokedTokens} 个令牌 / ${revokedClients} 个客户端`,
+        body: "远程 MCP 会话已断开，需重新配对后方可接入。",
+      });
+      return {
+        triggered: true,
+        ok: true,
+        reopenedPairing: false,
+        revokedTokens,
+        revokedClients,
+      };
+    }
+
+    const msg = typeof res.message === "string" ? res.message : "Tailscale OAuth daemon is not ready.";
+    notify({
+      title: "Gemini Use 取消认证未就绪",
+      subtitle: "请先启用 Tailscale + OAuth 服务",
+      body: msg,
+    });
+    return { triggered: true, ok: false, reason: msg };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    notify({
+      title: "Gemini Use 取消认证失败",
+      subtitle: "无法连接本地 OAuth Admin IPC",
+      body: msg,
+    });
+    return { triggered: true, ok: false, reason: msg };
+  }
+}

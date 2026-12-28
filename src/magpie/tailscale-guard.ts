@@ -1,3 +1,4 @@
+import http from "node:http";
 import { callAdminIpc } from "../transport/admin-ipc.js";
 import type { RemoteSavedConfig } from "../transport/oauth-types.js";
 import { getAutoStartServiceStatus, loadRemoteConfig } from "../transport/service-manager.js";
@@ -64,29 +65,54 @@ async function defaultCheckHealth(
   port: number
 ): Promise<{ ok: boolean; authMode?: string; detail?: string }> {
   const healthUrl = `http://127.0.0.1:${port}/health`;
-  try {
-    const res = await fetch(healthUrl, {
-      method: "GET",
-      signal: AbortSignal.timeout(1_500),
+  return new Promise((resolve) => {
+    const req = http.get(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/health",
+        timeout: 2_500,
+        headers: { Connection: "close" },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status >= 300) {
+            resolve({ ok: false, detail: `HTTP ${status} from ${healthUrl}` });
+            return;
+          }
+          try {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              ok?: unknown;
+              name?: unknown;
+              authMode?: unknown;
+            };
+            if (body.ok !== true || body.name !== "gemini-use") {
+              resolve({ ok: false, detail: `Unexpected health payload from ${healthUrl}` });
+              return;
+            }
+            resolve({
+              ok: true,
+              authMode: typeof body.authMode === "string" ? body.authMode : undefined,
+            });
+          } catch {
+            resolve({ ok: false, detail: `Invalid JSON from ${healthUrl}` });
+          }
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("timeout"));
     });
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return { ok: false, detail: `HTTP ${res.status} from ${healthUrl}` };
-    }
-    const body = (await res.json()) as { ok?: unknown; name?: unknown; authMode?: unknown };
-    if (body.ok !== true || body.name !== "gemini-use") {
-      return { ok: false, detail: `Unexpected health payload from ${healthUrl}` };
-    }
-    return {
-      ok: true,
-      authMode: typeof body.authMode === "string" ? body.authMode : undefined,
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      detail: err instanceof Error ? err.message : String(err),
-    };
-  }
+    req.on("error", (err) => {
+      resolve({
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    });
+  });
 }
 
 export async function verifyTailscaleRemoteReady(

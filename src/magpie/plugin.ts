@@ -11,16 +11,20 @@ import {
   type ToolCallExtra,
 } from "../tools/registry.js";
 import {
+  recordLastCleanupResult,
+  recordReconcileState,
   refreshLiveStatusSnapshot,
   startLiveStatusSync,
 } from "./live-status.js";
 import {
+  handleManagedCleanupTrigger,
   handleManagedPairTrigger,
   handleManagedRevokeTrigger,
   reconcileManagedTailscaleService,
   resetManagedServiceTestState,
   type ManagedServiceDeps,
 } from "./managed-service.js";
+import type { CleanupScope } from "./storage-audit.js";
 import {
   clearTailscaleGuardCache,
   getTailscaleStatus,
@@ -38,6 +42,8 @@ export interface MagpiePluginOptions {
   pairTriggerAt?: number;
   revokeTriggerAt?: number;
   revokeReopenPair?: boolean;
+  cleanupTriggerAt?: number;
+  cleanupScope?: CleanupScope;
   funnelPort?: number;
   remotePort?: number;
   readOnlyMode?: boolean;
@@ -78,6 +84,12 @@ function normalizeOptions(raw: unknown): MagpiePluginOptions {
   }
   if (typeof obj.revokeReopenPair === "boolean") {
     out.revokeReopenPair = obj.revokeReopenPair;
+  }
+  if (typeof obj.cleanupTriggerAt === "number" && Number.isFinite(obj.cleanupTriggerAt) && obj.cleanupTriggerAt > 0) {
+    out.cleanupTriggerAt = obj.cleanupTriggerAt;
+  }
+  if (obj.cleanupScope === "all" || obj.cleanupScope === "audit" || obj.cleanupScope === "db") {
+    out.cleanupScope = obj.cleanupScope;
   }
   if (obj.funnelPort === 443 || obj.funnelPort === 8443 || obj.funnelPort === 10000) {
     out.funnelPort = obj.funnelPort;
@@ -130,24 +142,39 @@ function createMagpiePlugin(deps?: {
     _input?: Record<string, unknown>,
     rawOptions?: unknown
   ): Promise<{ tool: Record<string, MagpieToolDef> }> => {
-    const pluginOpts = normalizeOptions(rawOptions);
+    const resolvedRawOptions =
+      rawOptions && typeof rawOptions === "object" && Object.keys(rawOptions as Record<string, unknown>).length > 0
+        ? rawOptions
+        : _input && typeof _input === "object" && "options" in _input
+          ? (_input as Record<string, unknown>).options
+          : rawOptions;
+    const pluginOpts = normalizeOptions(resolvedRawOptions);
     const config = loadGlobalConfig();
     const stateDir = deps?.stateDirOverride ?? config.runtime.stateDir;
     const defaultRemotePort = pluginOpts.remotePort ?? config.transport.remotePort;
     const defaultFunnelPort = pluginOpts.funnelPort ?? 443;
     const launchMode: MagpieLaunchMode = pluginOpts.launchMode ?? "managed";
-    const autoStart = pluginOpts.autoStart === true;
+    // Default to auto-starting in managed sandbox mode on install/upgrade/reload
+    // unless the user explicitly disables autoStart (`false`) or switches to manual mode.
+    const autoStart = launchMode === "managed" && pluginOpts.autoStart !== false;
+
+    recordReconcileState({
+      autoStart,
+      action: autoStart ? "starting" : "disabled",
+      reason: null,
+    });
 
     // Background non-blocking status snapshot sync for the CSP-sandboxed Magpie plugin page.
     // Writes non-secret status into magpie/page/live-status.js so the page can load it via script-src
     // even under Magpie's strict `connect-src 'none'` CSP.
     if (!deps?.disableBackgroundReconcile) {
-      startLiveStatusSync({ remotePort: defaultRemotePort });
+      startLiveStatusSync({ remotePort: defaultRemotePort, stateDir });
     }
 
-    // Background non-blocking reconciliation when managed mode + autoStart or pair trigger is active.
-    // Never blocks Magpie host startup (`magpie plugin add` / `magpie plugin --json`).
-    if (!deps?.disableBackgroundReconcile && (autoStart || pluginOpts.pairTriggerAt || pluginOpts.revokeTriggerAt)) {
+    // Background non-blocking reconciliation on install, upgrade, reload, or option change.
+    // Always runs reconcileManagedTailscaleService so enabling autoStart boots/reuses the daemon
+    // and disabling autoStart (or switching to manual) cleanly stops an owned sandbox daemon.
+    if (!deps?.disableBackgroundReconcile) {
       const managedDeps = deps?.managedDeps ?? (deps?.guardDeps ? { guardDeps: deps.guardDeps } : undefined);
       void reconcileManagedTailscaleService({
         config,
@@ -159,14 +186,19 @@ function createMagpiePlugin(deps?: {
         readOnlyMode: pluginOpts.readOnlyMode === true,
         deps: managedDeps,
       })
-        .then(() =>
-          handleManagedRevokeTrigger({
+        .then((res) => {
+          recordReconcileState({
+            autoStart,
+            action: res.action,
+            reason: res.reason ? res.reason.slice(0, 140) : null,
+          });
+          return handleManagedRevokeTrigger({
             stateDir,
             revokeTriggerAt: pluginOpts.revokeTriggerAt,
             revokeReopenPair: pluginOpts.revokeReopenPair,
             deps: managedDeps,
-          })
-        )
+          });
+        })
         .then(() =>
           handleManagedPairTrigger({
             stateDir,
@@ -174,9 +206,26 @@ function createMagpiePlugin(deps?: {
             deps: managedDeps,
           })
         )
-        .then(() => refreshLiveStatusSnapshot({ remotePort: defaultRemotePort }))
-        .catch(() => {
-          // Errors are surfaced via desktop notifications & `remote_status`
+        .then(() => {
+          const cleanupRes = handleManagedCleanupTrigger({
+            stateDir,
+            cleanupTriggerAt: pluginOpts.cleanupTriggerAt,
+            cleanupScope: pluginOpts.cleanupScope,
+            deps: managedDeps,
+          });
+          if (cleanupRes.triggered && cleanupRes.result) {
+            recordLastCleanupResult(cleanupRes.result);
+          }
+        })
+        .catch((err) => {
+          recordReconcileState({
+            autoStart,
+            action: "error",
+            reason: err instanceof Error ? err.message.slice(0, 140) : String(err).slice(0, 140),
+          });
+        })
+        .finally(() => {
+          void refreshLiveStatusSnapshot({ remotePort: defaultRemotePort, stateDir });
         });
     }
 
@@ -565,6 +614,7 @@ export const _internal = {
   reconcileManagedTailscaleService,
   handleManagedPairTrigger,
   handleManagedRevokeTrigger,
+  handleManagedCleanupTrigger,
   resetManagedServiceTestState,
 };
 

@@ -1,5 +1,14 @@
 import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
 import path from "node:path";
+import {
+  inspectLocalStorage,
+  readToolAuditSnapshot,
+  type CleanupResult,
+  type LocalStorageSnapshot,
+  type ToolAuditSnapshot,
+} from "./storage-audit.js";
 
 export interface MagpieLiveStatusSnapshot {
   updatedAt: number;
@@ -11,6 +20,12 @@ export interface MagpieLiveStatusSnapshot {
     readOnlyMode: boolean;
     keychainAccess: boolean | null;
     daemonMode: string | null;
+    probeError?: string | null;
+    reconcile?: {
+      autoStart: boolean;
+      action: string | null;
+      reason: string | null;
+    } | null;
   };
   oauth: {
     pairingState: "OPEN" | "CLOSED" | "LOCKED" | null;
@@ -34,10 +49,14 @@ export interface MagpieLiveStatusSnapshot {
     activeProcesses: number;
     connected: boolean;
   };
+  audit: ToolAuditSnapshot;
+  storage: LocalStorageSnapshot;
+  lastCleanup: CleanupResult | null;
 }
 
 export interface LiveStatusSyncOptions {
   remotePort: number;
+  stateDir?: string;
   targetFile?: string;
   intervalMs?: number;
   fetchFn?: typeof fetch;
@@ -47,8 +66,30 @@ const DEFAULT_LIVE_STATUS_FILE = path.resolve(
   import.meta.dirname,
   "../../magpie/page/live-status.js"
 );
+const DEFAULT_STATE_DIR = path.join(os.homedir(), ".gemini-use", "state");
 
 let activeSyncTimer: ReturnType<typeof setInterval> | null = null;
+let activeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let lastCleanupResult: CleanupResult | null = null;
+let lastReconcileState: { autoStart: boolean; action: string | null; reason: string | null } | null = null;
+let lastHealthySnapshot: MagpieLiveStatusSnapshot | null = null;
+let consecutiveOfflineCount = 0;
+
+export function recordLastCleanupResult(result: CleanupResult | null): void {
+  lastCleanupResult = result;
+}
+
+export function recordReconcileState(
+  state: { autoStart: boolean; action: string | null; reason: string | null } | null
+): void {
+  lastReconcileState = state;
+}
+
+export function resetLiveStatusSyncState(): void {
+  lastHealthySnapshot = null;
+  consecutiveOfflineCount = 0;
+  lastReconcileState = null;
+}
 
 function sanitizeLastOAuthError(
   raw: unknown
@@ -62,12 +103,56 @@ function sanitizeLastOAuthError(
   return { status, error, at };
 }
 
+function probeLoopbackHealthHttp(
+  remotePort: number,
+  timeoutMs = 3000
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; error: string }> {
+  return new Promise((resolve) => {
+    const req = http.get(
+      {
+        hostname: "127.0.0.1",
+        port: remotePort,
+        path: "/health",
+        timeout: timeoutMs,
+        headers: { Connection: "close" },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const statusCode = res.statusCode ?? 0;
+          if (statusCode < 200 || statusCode >= 300) {
+            resolve({ ok: false, error: `HTTP ${statusCode}` });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            resolve({ ok: true, data: parsed });
+          } catch {
+            resolve({ ok: false, error: "INVALID_JSON" });
+          }
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("TIMEOUT"));
+    });
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      resolve({ ok: false, error: err.code || err.message || "ECONNREFUSED" });
+    });
+  });
+}
+
 export async function probeLocalHealthSnapshot(
   remotePort: number,
-  fetchFn: typeof fetch = fetch
+  fetchFn?: typeof fetch,
+  stateDir: string = DEFAULT_STATE_DIR
 ): Promise<MagpieLiveStatusSnapshot> {
   const now = Date.now();
-  const offline: MagpieLiveStatusSnapshot = {
+  const audit = readToolAuditSnapshot(stateDir, 200);
+  const storage = inspectLocalStorage(stateDir);
+
+  const makeOffline = (probeError: string | null): MagpieLiveStatusSnapshot => ({
     updatedAt: now,
     remotePort,
     service: {
@@ -77,6 +162,8 @@ export async function probeLocalHealthSnapshot(
       readOnlyMode: false,
       keychainAccess: null,
       daemonMode: null,
+      probeError,
+      reconcile: lastReconcileState,
     },
     oauth: {
       pairingState: null,
@@ -96,19 +183,35 @@ export async function probeLocalHealthSnapshot(
       activeProcesses: 0,
       connected: false,
     },
-  };
+    audit,
+    storage,
+    lastCleanup: lastCleanupResult,
+  });
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 2000);
+  let data: Record<string, unknown>;
+  if (fetchFn) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetchFn(`http://127.0.0.1:${remotePort}/health`, {
+        method: "GET",
+        signal: controller.signal,
+      });
+      if (!res.ok) return makeOffline(`HTTP ${res.status}`);
+      data = (await res.json()) as Record<string, unknown>;
+    } catch (err) {
+      return makeOffline(err instanceof Error ? err.message.slice(0, 80) : "FETCH_ERROR");
+    } finally {
+      clearTimeout(timeout);
+    }
+  } else {
+    const probe = await probeLoopbackHealthHttp(remotePort, 3000);
+    if (!probe.ok) return makeOffline(probe.error.slice(0, 80));
+    data = probe.data;
+  }
+  if (data.ok !== true) return makeOffline("HEALTH_NOT_OK");
+
   try {
-    const res = await fetchFn(`http://127.0.0.1:${remotePort}/health`, {
-      method: "GET",
-      signal: controller.signal,
-    });
-    if (!res.ok) return offline;
-    const data = (await res.json()) as Record<string, unknown>;
-    if (data.ok !== true) return offline;
-
     const pairingObj =
       data.pairing && typeof data.pairing === "object"
         ? (data.pairing as Record<string, unknown>)
@@ -170,6 +273,8 @@ export async function probeLocalHealthSnapshot(
         readOnlyMode: data.readOnlyMode === true,
         keychainAccess: typeof data.keychain_access === "boolean" ? data.keychain_access : null,
         daemonMode: typeof data.daemon_mode === "string" ? data.daemon_mode : null,
+        probeError: null,
+        reconcile: lastReconcileState,
       },
       oauth: {
         pairingState,
@@ -193,11 +298,12 @@ export async function probeLocalHealthSnapshot(
         activeProcesses,
         connected: activeSessions > 0,
       },
+      audit,
+      storage,
+      lastCleanup: lastCleanupResult,
     };
-  } catch {
-    return offline;
-  } finally {
-    clearTimeout(timeout);
+  } catch (err) {
+    return makeOffline(err instanceof Error ? err.message.slice(0, 80) : "PARSE_ERROR");
   }
 }
 
@@ -222,9 +328,39 @@ export function writeLiveStatusScript(
 export async function refreshLiveStatusSnapshot(
   opts: LiveStatusSyncOptions
 ): Promise<MagpieLiveStatusSnapshot> {
-  const snapshot = await probeLocalHealthSnapshot(opts.remotePort, opts.fetchFn);
-  writeLiveStatusScript(snapshot, opts.targetFile ?? DEFAULT_LIVE_STATUS_FILE);
-  return snapshot;
+  const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
+  let snapshot = await probeLocalHealthSnapshot(opts.remotePort, opts.fetchFn, stateDir);
+
+  if (!snapshot.service.ok) {
+    await new Promise((r) => setTimeout(r, 250));
+    snapshot = await probeLocalHealthSnapshot(opts.remotePort, opts.fetchFn, stateDir);
+  }
+
+  let toWrite = snapshot;
+  if (snapshot.service.ok) {
+    consecutiveOfflineCount = 0;
+    lastHealthySnapshot = snapshot;
+  } else {
+    consecutiveOfflineCount += 1;
+    if (
+      consecutiveOfflineCount < 2 &&
+      lastHealthySnapshot &&
+      lastHealthySnapshot.remotePort === opts.remotePort
+    ) {
+      toWrite = {
+        ...lastHealthySnapshot,
+        updatedAt: snapshot.updatedAt,
+        audit: snapshot.audit,
+        storage: snapshot.storage,
+        lastCleanup: snapshot.lastCleanup,
+      };
+    } else {
+      lastHealthySnapshot = null;
+    }
+  }
+
+  writeLiveStatusScript(toWrite, opts.targetFile ?? DEFAULT_LIVE_STATUS_FILE);
+  return toWrite;
 }
 
 export function startLiveStatusSync(opts: LiveStatusSyncOptions): () => void {
@@ -235,9 +371,22 @@ export function startLiveStatusSync(opts: LiveStatusSyncOptions): () => void {
   const tick = () => {
     if (inFlight) return;
     inFlight = true;
-    void refreshLiveStatusSnapshot(opts).finally(() => {
-      inFlight = false;
-    });
+    void refreshLiveStatusSnapshot(opts)
+      .then((snap) => {
+        if (!snap.service.ok || consecutiveOfflineCount === 1) {
+          if (activeRetryTimer) clearTimeout(activeRetryTimer);
+          activeRetryTimer = setTimeout(() => {
+            activeRetryTimer = null;
+            tick();
+          }, 1200);
+          if (typeof activeRetryTimer.unref === "function") {
+            activeRetryTimer.unref();
+          }
+        }
+      })
+      .finally(() => {
+        inFlight = false;
+      });
   };
 
   tick();
@@ -252,5 +401,9 @@ export function stopLiveStatusSync(): void {
   if (activeSyncTimer) {
     clearInterval(activeSyncTimer);
     activeSyncTimer = null;
+  }
+  if (activeRetryTimer) {
+    clearTimeout(activeRetryTimer);
+    activeRetryTimer = null;
   }
 }

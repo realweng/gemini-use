@@ -20,6 +20,11 @@ import {
   type BrowserGuideDeps,
 } from "./browser-guide.js";
 import {
+  cleanupHistoricalData,
+  type CleanupResult,
+  type CleanupScope,
+} from "./storage-audit.js";
+import {
   clearTailscaleGuardCache,
   openTailscalePairing,
   revokeTailscaleOAuth,
@@ -44,6 +49,7 @@ export interface ManagedServiceDeps {
     stateDir: string,
     opts: { reopenPairing?: boolean; ttlSec?: number }
   ) => Promise<Record<string, unknown>>;
+  cleanupHistory?: (stateDir: string, scope: CleanupScope) => CleanupResult;
 }
 
 interface OwnedDaemonState {
@@ -60,20 +66,22 @@ const TRIGGER_LOCK_TTL_MS = 5 * 60_000;
 let ownedDaemon: OwnedDaemonState | null = null;
 let lastHandledPairTriggerAt = 0;
 let lastHandledRevokeTriggerAt = 0;
+let lastHandledCleanupTriggerAt = 0;
 let exitHookRegistered = false;
 
 export function resetManagedServiceTestState(): void {
   lastHandledPairTriggerAt = 0;
   lastHandledRevokeTriggerAt = 0;
+  lastHandledCleanupTriggerAt = 0;
 }
 
 /**
  * OS-atomic cross-process deduplication so Magpie plugin host restarts or
- * duplicate module reloads never fire the same pair/revoke trigger twice.
+ * duplicate module reloads never fire the same pair/revoke/cleanup trigger twice.
  */
 function claimManagedTrigger(
   stateDir: string,
-  kind: "pair" | "revoke",
+  kind: "pair" | "revoke" | "cleanup",
   triggerAt: number
 ): boolean {
   const runDir = path.join(stateDir, "run");
@@ -222,7 +230,9 @@ export async function reconcileManagedTailscaleService(params: {
     const core = createRuntimeCore(runtimeConfig, { isDaemonMode: true });
     await core.taskManager.init();
     await core.processRegistry.init();
-    await core.mcpProxy.connectAll();
+    // Connect downstream MCP proxy servers in the background so a slow/offline downstream server
+    // can never block or abort local OAuth daemon startup.
+    void core.mcpProxy.connectAll().catch(() => {});
 
     const shutdownCore = async () => {
       await core.mcpProxy.closeAll().catch(() => {});
@@ -515,4 +525,56 @@ export async function handleManagedRevokeTrigger(params: {
     });
     return { triggered: true, ok: false, reason: msg };
   }
+}
+
+function formatBytesShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function handleManagedCleanupTrigger(params: {
+  stateDir: string;
+  cleanupTriggerAt?: number;
+  cleanupScope?: CleanupScope;
+  deps?: ManagedServiceDeps;
+}): { triggered: boolean; result?: CleanupResult; reason?: string } {
+  const triggerAt = params.cleanupTriggerAt;
+  if (typeof triggerAt !== "number" || !Number.isFinite(triggerAt) || triggerAt <= 0) {
+    return { triggered: false };
+  }
+  if (triggerAt <= lastHandledCleanupTriggerAt) {
+    return { triggered: false };
+  }
+  const now = params.deps?.now ? params.deps.now() : Date.now();
+  if (now - triggerAt > PAIR_TRIGGER_FRESH_WINDOW_MS) {
+    lastHandledCleanupTriggerAt = triggerAt;
+    return { triggered: false, reason: "stale_trigger_ignored" };
+  }
+
+  if (!claimManagedTrigger(params.stateDir, "cleanup", triggerAt)) {
+    lastHandledCleanupTriggerAt = triggerAt;
+    return { triggered: false, reason: "already_handled" };
+  }
+
+  lastHandledCleanupTriggerAt = triggerAt;
+  const scope: CleanupScope = params.cleanupScope ?? "all";
+  const notify = params.deps?.notify ?? ((p) => sendDesktopNotification(p));
+  const runCleanup = params.deps?.cleanupHistory ?? cleanupHistoricalData;
+
+  const result = runCleanup(params.stateDir, scope);
+  if (result.ok) {
+    notify({
+      title: "Gemini Use 历史数据已清理",
+      subtitle: `释放 ${formatBytesShort(result.freedBytes)}`,
+      body: `清理任务 ${result.deletedTasks} 条、进程记录 ${result.deletedProcesses} 条、日志文件 ${result.deletedLogFiles} 个`,
+    });
+  } else {
+    notify({
+      title: "Gemini Use 清理未完全成功",
+      subtitle: "部分历史数据清理失败",
+      body: result.message ?? "未知错误",
+    });
+  }
+  return { triggered: true, result };
 }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG, GlobalConfigSchema } from "../src/config/schema.js";
 import {
@@ -13,12 +14,18 @@ import {
   writeLiveStatusScript,
 } from "../src/magpie/live-status.js";
 import {
+  handleManagedCleanupTrigger,
   handleManagedPairTrigger,
   handleManagedRevokeTrigger,
   reconcileManagedTailscaleService,
   resetManagedServiceTestState,
 } from "../src/magpie/managed-service.js";
 import * as pluginModule from "../src/magpie/plugin.js";
+import {
+  cleanupHistoricalData,
+  inspectLocalStorage,
+  readToolAuditSnapshot,
+} from "../src/magpie/storage-audit.js";
 import {
   clearTailscaleGuardCache,
   isTailscaleHttpsUrl,
@@ -68,7 +75,7 @@ describe("Magpie plugin compatibility & Tailscale-only guard", () => {
     expect(pkg.magpie.summary.zh.length).toBeLessThanOrEqual(300);
     expect(pkg.magpie.options).toEqual({
       launchMode: "managed",
-      autoStart: false,
+      autoStart: true,
       funnelPort: 443,
       remotePort: 3847,
       readOnlyMode: false,
@@ -109,7 +116,18 @@ describe("Magpie plugin compatibility & Tailscale-only guard", () => {
     expect(html).toContain('id="btn-revoke-only"');
     expect(html).toContain('id="ts-install-box"');
     expect(html).toContain('id="panel-managed"');
+    expect(html).toContain('id="panel-audit"');
+    expect(html).toContain('id="audit-tbody"');
+    expect(html).toContain('id="audit-pagination"');
+    expect(html).toContain('id="audit-page-size"');
+    expect(html).toContain('id="btn-audit-prev"');
+    expect(html).toContain('id="btn-audit-next"');
+    expect(html).toContain('id="panel-storage"');
+    expect(html).toContain('id="btn-cleanup-all"');
+    expect(html).toContain('id="btn-cleanup-audit"');
+    expect(html).toContain('id="btn-cleanup-db"');
     expect(html).toContain('id="panel-manual"');
+    expect(js).not.toMatch(/\.innerHTML\s*=/);
     expect(html).not.toContain("--local");
     expect(html).not.toContain("--bridge");
     expect(js).not.toContain("--local");
@@ -467,6 +485,7 @@ describe("Magpie plugin compatibility & Tailscale-only guard", () => {
     try {
       const unconfiguredFactory = pluginModule._internal.createMagpiePlugin({
         stateDirOverride: tmpDir,
+        disableBackgroundReconcile: true,
         guardDeps: { loadRemoteConfig: () => null },
       });
       const hooks1 = await unconfiguredFactory({}, { readOnlyMode: false });
@@ -501,14 +520,26 @@ describe("Magpie plugin compatibility & Tailscale-only guard", () => {
 
       const statusRes = JSON.parse(await hooks1.tool.remote_status.execute({})) as {
         mode: string;
+        pluginOptions: { launchMode: string; autoStart: boolean };
         guard: { ready: boolean; code: string };
       };
       expect(statusRes.mode).toBe("tailscale-only");
+      expect(statusRes.pluginOptions.launchMode).toBe("managed");
+      expect(statusRes.pluginOptions.autoStart).toBe(true);
       expect(statusRes.guard.ready).toBe(false);
       expect(statusRes.guard.code).toBe("TAILSCALE_NOT_CONFIGURED");
 
+      const hooksDisabledAutoStart = await unconfiguredFactory({}, { autoStart: false });
+      const disabledStatus = JSON.parse(
+        await hooksDisabledAutoStart.tool.remote_status.execute({})
+      ) as {
+        pluginOptions: { autoStart: boolean };
+      };
+      expect(disabledStatus.pluginOptions.autoStart).toBe(false);
+
       const readyFactory = pluginModule._internal.createMagpiePlugin({
         stateDirOverride: tmpDir,
+        disableBackgroundReconcile: true,
         guardDeps: {
           loadRemoteConfig: () => ({
             publicUrl: "https://mac.tail1234.ts.net",
@@ -592,6 +623,156 @@ describe("Magpie plugin compatibility & Tailscale-only guard", () => {
       expect(offlineSnapshot.service.ok).toBe(false);
       expect(offlineSnapshot.oauth.authorized).toBe(false);
       expect(offlineSnapshot.mcp.connected).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads tool audit snapshots, inspects local DB storage, and safely cleans only historical data", async () => {
+    resetManagedServiceTestState();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gu-magpie-storage-audit-"));
+    try {
+      const logsDir = path.join(tmpDir, "logs");
+      const runDir = path.join(tmpDir, "run");
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.mkdirSync(runDir, { recursive: true });
+
+      const remoteJsonPath = path.join(tmpDir, "remote.json");
+      fs.writeFileSync(remoteJsonPath, JSON.stringify({ mode: "tailscale" }), "utf8");
+
+      const nowIso = new Date().toISOString();
+      const oldIso = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+      const auditPath = path.join(logsDir, "tool-audit.jsonl");
+      fs.writeFileSync(
+        auditPath,
+        [
+          JSON.stringify({ ts: oldIso, entryTool: "gemini_use_read", action: "fs_read", tier: "read", decision: "allow", durationMs: 12, isError: false }),
+          JSON.stringify({ ts: nowIso, entryTool: "gemini_use_write", action: "shell_exec", tier: "write", decision: "allow", durationMs: 150, isError: true }),
+          JSON.stringify({ ts: nowIso, entryTool: "gemini_use_write", action: "shell_exec", tier: "write", decision: "deny", reasonCode: "READ_ONLY_MODE", durationMs: 2, isError: false }),
+        ].join("\n") + "\n",
+        "utf8"
+      );
+      fs.writeFileSync(path.join(logsDir, "tool-audit.jsonl.1"), "rotated-old-audit\n".repeat(20), "utf8");
+
+      const activeTaskLog = path.join(logsDir, "task-running.log");
+      const finishedTaskLog = path.join(logsDir, "task-done.log");
+      const orphanLog = path.join(logsDir, "orphan.log");
+      fs.writeFileSync(activeTaskLog, "active-log-data", "utf8");
+      fs.writeFileSync(finishedTaskLog, "finished-log-data".repeat(50), "utf8");
+      fs.writeFileSync(orphanLog, "orphan-log-data".repeat(50), "utf8");
+
+      const tasksDbPath = path.join(tmpDir, "tasks.db");
+      const tasksDb = new DatabaseSync(tasksDbPath);
+      tasksDb.exec(`
+        CREATE TABLE tasks (task_id TEXT PRIMARY KEY, status TEXT, log_path TEXT);
+        CREATE TABLE processes (id TEXT PRIMARY KEY, status TEXT, log_path TEXT);
+        CREATE TABLE shell_sessions (id TEXT PRIMARY KEY);
+      `);
+      tasksDb.prepare("INSERT INTO tasks VALUES (?, ?, ?)").run("t-run", "running", activeTaskLog);
+      tasksDb.prepare("INSERT INTO tasks VALUES (?, ?, ?)").run("t-done", "completed", finishedTaskLog);
+      tasksDb.prepare("INSERT INTO processes VALUES (?, ?, ?)").run("p-run", "running", null);
+      tasksDb.prepare("INSERT INTO processes VALUES (?, ?, ?)").run("p-stop", "stopped", null);
+      tasksDb.close();
+
+      const oauthDbPath = path.join(tmpDir, "oauth.db");
+      const oauthDb = new DatabaseSync(oauthDbPath);
+      oauthDb.exec(`
+        CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, revoked_at INTEGER);
+        CREATE TABLE oauth_tokens (token_hash TEXT PRIMARY KEY, client_id TEXT, expires_at INTEGER, revoked_at INTEGER);
+        CREATE TABLE oauth_audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, event_type TEXT);
+      `);
+      const now = Date.now();
+      const oldTs = now - 48 * 3600 * 1000;
+      oauthDb.prepare("INSERT INTO oauth_clients VALUES (?, ?)").run("cli-active", null);
+      oauthDb.prepare("INSERT INTO oauth_clients VALUES (?, ?)").run("cli-revoked", oldTs);
+      oauthDb.prepare("INSERT INTO oauth_tokens VALUES (?, ?, ?, ?)").run("tok-active", "cli-active", now + 3600_000, null);
+      oauthDb.prepare("INSERT INTO oauth_tokens VALUES (?, ?, ?, ?)").run("tok-expired", "cli-revoked", oldTs, oldTs);
+      oauthDb.prepare("INSERT INTO oauth_audit_log (ts, event_type) VALUES (?, ?)").run(oldTs, "token_issued");
+      oauthDb.prepare("INSERT INTO oauth_audit_log (ts, event_type) VALUES (?, ?)").run(now, "token_refreshed");
+      oauthDb.close();
+
+      const auditSnap = readToolAuditSnapshot(tmpDir, 20);
+      expect(auditSnap.auditLogExists).toBe(true);
+      expect(auditSnap.totalParsed).toBe(3);
+      expect(auditSnap.last24hCalls).toBe(2);
+      expect(auditSnap.readCalls).toBe(1);
+      expect(auditSnap.writeCalls).toBe(2);
+      expect(auditSnap.deniedCalls).toBe(1);
+      expect(auditSnap.errorCalls).toBe(1);
+      expect(auditSnap.topActions[0].action).toBe("shell_exec");
+      expect(auditSnap.topActions[0].count).toBe(2);
+      expect(auditSnap.recent[0].decision).toBe("deny");
+
+      const storageBefore = inspectLocalStorage(tmpDir);
+      expect(storageBefore.totalBytes).toBeGreaterThan(0);
+      expect(storageBefore.cleanableBytes).toBeGreaterThan(0);
+      expect(storageBefore.counts.runningTasks).toBe(1);
+      expect(storageBefore.counts.finishedTasks).toBe(1);
+      expect(storageBefore.counts.runningProcesses).toBe(1);
+      expect(storageBefore.counts.stoppedProcesses).toBe(1);
+      expect(storageBefore.counts.activeOAuthClients).toBe(1);
+      expect(storageBefore.counts.revokedOAuthClients).toBe(1);
+      expect(storageBefore.counts.cleanableLogFiles).toBe(2);
+
+      const notices: Array<{ title: string; subtitle: string; body: string }> = [];
+      const baseNow = 1_700_000_500_000;
+      const staleCleanup = await handleManagedCleanupTrigger({
+        stateDir: tmpDir,
+        cleanupTriggerAt: baseNow - 120_000,
+        cleanupScope: "all",
+        deps: { now: () => baseNow, notify: (p) => notices.push(p) },
+      });
+      expect(staleCleanup.triggered).toBe(false);
+      expect(staleCleanup.reason).toBe("stale_trigger_ignored");
+
+      const triggerTs = baseNow - 2_000;
+      const freshCleanup = await handleManagedCleanupTrigger({
+        stateDir: tmpDir,
+        cleanupTriggerAt: triggerTs,
+        cleanupScope: "all",
+        deps: { now: () => baseNow, notify: (p) => notices.push(p) },
+      });
+      expect(freshCleanup.triggered).toBe(true);
+      expect(freshCleanup.result?.ok).toBe(true);
+      expect(freshCleanup.result?.deletedTasks).toBe(1);
+      expect(freshCleanup.result?.deletedProcesses).toBe(1);
+      expect(freshCleanup.result?.deletedLogFiles).toBe(2);
+      expect(freshCleanup.result?.prunedOAuthRows).toBe(4);
+      expect(notices).toHaveLength(1);
+
+      resetManagedServiceTestState();
+      const dupCleanup = await handleManagedCleanupTrigger({
+        stateDir: tmpDir,
+        cleanupTriggerAt: triggerTs,
+        cleanupScope: "all",
+        deps: { now: () => baseNow, notify: (p) => notices.push(p) },
+      });
+      expect(dupCleanup.triggered).toBe(false);
+      expect(dupCleanup.reason).toBe("already_handled");
+      expect(notices).toHaveLength(1);
+
+      expect(fs.existsSync(remoteJsonPath)).toBe(true);
+      expect(fs.existsSync(activeTaskLog)).toBe(true);
+      expect(fs.existsSync(finishedTaskLog)).toBe(false);
+      expect(fs.existsSync(orphanLog)).toBe(false);
+      expect(fs.existsSync(path.join(logsDir, "tool-audit.jsonl.1"))).toBe(false);
+      expect(fs.statSync(auditPath).size).toBe(0);
+
+      const storageAfter = inspectLocalStorage(tmpDir);
+      expect(storageAfter.counts.runningTasks).toBe(1);
+      expect(storageAfter.counts.finishedTasks).toBe(0);
+      expect(storageAfter.counts.runningProcesses).toBe(1);
+      expect(storageAfter.counts.stoppedProcesses).toBe(0);
+      expect(storageAfter.counts.activeOAuthClients).toBe(1);
+      expect(storageAfter.counts.revokedOAuthClients).toBe(0);
+      expect(storageAfter.counts.activeOAuthTokens).toBe(1);
+      expect(storageAfter.counts.oauthAuditRows).toBe(0);
+      expect(storageAfter.counts.cleanableLogFiles).toBe(0);
+
+      const noopCleanup = cleanupHistoricalData(tmpDir, "all");
+      expect(noopCleanup.ok).toBe(true);
+      expect(noopCleanup.deletedTasks).toBe(0);
+      expect(noopCleanup.prunedOAuthRows).toBe(0);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

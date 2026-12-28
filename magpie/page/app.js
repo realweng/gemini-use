@@ -7,6 +7,7 @@ const I18N = {
     badgeTools: "5 个 CQRS / 运维工具",
     statusTitle: "实时连接与配对状态",
     refreshBtn: "刷新状态",
+    refreshingBtn: "刷新中…",
     tileServiceLabel: "本地 OAuth 服务",
     tileOAuthLabel: "Gemini App OAuth 授权",
     tilePairingLabel: "配对窗口状态",
@@ -71,6 +72,72 @@ const I18N = {
     managedNote1: "已验证 Magpie 沙盒可直接访问 macOS 登录钥匙串、SSH 代理（~/.ssh 与 ssh-agent）以及内外网 Git 仓库，日常开发默认使用此模式即可。",
     managedNote2: "托管拉起的服务生命周期随 Magpie 启停（若本机已有独立 OS 服务在运行则自动复用且不受退出影响）。",
     managedNote3: "8 位一次性配对码不在页面常驻显示，点击配对后会通过浏览器向导与系统桌面通知安全展示。",
+    auditTitle: "实时工具调用与审计日志",
+    auditFilterAll: "全部",
+    auditFilterWrite: "仅写入/执行",
+    auditFilterIssues: "拒绝/异常",
+    auditKpi24h: "近 24 小时调用",
+    auditKpiRW: "读 / 写调用分布",
+    auditKpiIssues: "拒绝 / 异常",
+    auditKpiAvg: "平均耗时",
+    auditTotalPrefix: "窗口累计",
+    auditCallsUnit: "次",
+    auditReadLabel: "读",
+    auditWriteLabel: "写",
+    auditDeniedLabel: "拒绝",
+    auditErrorLabel: "异常",
+    auditLastCallPrefix: "最近调用",
+    auditNoCallsYet: "尚无记录",
+    auditColTime: "时间",
+    auditColAction: "工具动作",
+    auditColTier: "层级",
+    auditColResult: "结果",
+    auditColDuration: "耗时",
+    auditTierRead: "只读",
+    auditTierWrite: "写入",
+    auditResAllow: "放行",
+    auditResDeny: "拒绝",
+    auditResErr: "异常",
+    auditEmpty: "暂无工具调用审计记录",
+    auditEmptyFiltered: "当前筛选条件下无匹配记录",
+    auditPrevPage: "上一页",
+    auditNextPage: "下一页",
+    auditPageSizeUnit: "条/页",
+    auditPagePrefix: "第",
+    auditPageSuffix: "页",
+    auditShowingUnit: "条",
+    auditCappedPrefix: "显示最近",
+    storageTitle: "本地数据库与存储占用",
+    storageTotalPrefix: "总占用",
+    storageTasksDb: "任务与进程 DB (tasks.db)",
+    storageOAuthDb: "OAuth 凭证 DB (oauth.db)",
+    storageLogs: "审计与任务日志",
+    storageCleanable: "可安全清理估算",
+    storageRunning: "运行中",
+    storageFinished: "历史任务",
+    storageStopped: "已停进程",
+    storageActiveClients: "活跃客户端",
+    storageRevokedClients: "已吊销",
+    storageOAuthAudit: "OAuth 审计",
+    storageAuditFile: "审计日志",
+    storageTaskLogs: "任务日志",
+    storageCleanableFiles: "可删日志",
+    storageProtectedPrefix: "核心受保护",
+    storageVacuumHint: "含 DB 历史行 VACUUM 回收",
+    cleanupAllBtn: "一键清理全部历史数据",
+    cleanupAuditBtn: "仅清空审计日志",
+    cleanupDbBtn: "仅清理历史任务 / DB 并压缩",
+    cleanupTriggeredAll: "已触发清理全部历史数据，插件宿主将在数秒内完成并刷新占用…",
+    cleanupTriggeredAudit: "已触发清空工具审计日志，插件宿主将在数秒内完成并刷新…",
+    cleanupTriggeredDb: "已触发清理历史任务/DB 并执行 VACUUM 压缩，插件宿主将在数秒内完成…",
+    cleanupDonePrefix: "上次清理完成",
+    cleanupFreedLabel: "释放空间",
+    cleanupDetailTasks: "历史任务",
+    cleanupDetailProcs: "已停进程",
+    cleanupDetailLogs: "日志文件",
+    cleanupDetailOAuth: "OAuth 历史行",
+    cleanupFailedPrefix: "清理失败",
+    storageSafetyNote: "安全保护：清理仅删除已结束任务/进程记录、历史日志、工具审计日志及已过期/吊销的 OAuth 历史并执行 SQLite VACUUM，绝不影响当前活跃的 OAuth 授权、配置文件与运行中任务。",
     toolsTitle: "已暴露给 Magpie Agent 的工具（/mcp/magpie/tools）",
     toolsHint: "在「资源库 → MCP → gemini-use」中勾选目标 Agent 后即可在对话中直接触发以下工具：",
     toolStatus: "检查 Tailscale Funnel、OAuth 守护进程与配对状态（始终可调用）。",
@@ -100,6 +167,7 @@ const I18N = {
     badgeTools: "5 CQRS / Ops Tools",
     statusTitle: "Live Pairing & MCP Connection Status",
     refreshBtn: "Refresh",
+    refreshingBtn: "Refreshing...",
     tileServiceLabel: "Local OAuth Service",
     tileOAuthLabel: "Gemini App OAuth",
     tilePairingLabel: "Pairing Window",
@@ -164,6 +232,72 @@ const I18N = {
     managedNote1: "Verified native access to macOS Keychain, ssh-agent (~/.ssh), and internal/external Git remotes inside Magpie's sandbox.",
     managedNote2: "Services launched by the plugin follow Magpie's lifecycle (an existing standalone OS service is reused and stays independent).",
     managedNote3: "One-time 8-char pairing passcodes are never kept on this page; they are shown securely via the browser guide and desktop notification.",
+    auditTitle: "Live Tool Calls & Audit Logs",
+    auditFilterAll: "All",
+    auditFilterWrite: "Write / Exec",
+    auditFilterIssues: "Denied / Errors",
+    auditKpi24h: "Calls (24h)",
+    auditKpiRW: "Read / Write Split",
+    auditKpiIssues: "Denied / Errors",
+    auditKpiAvg: "Avg Latency",
+    auditTotalPrefix: "Window total",
+    auditCallsUnit: "calls",
+    auditReadLabel: "Read",
+    auditWriteLabel: "Write",
+    auditDeniedLabel: "Denied",
+    auditErrorLabel: "Error",
+    auditLastCallPrefix: "Last call",
+    auditNoCallsYet: "No calls yet",
+    auditColTime: "Time",
+    auditColAction: "Action",
+    auditColTier: "Tier",
+    auditColResult: "Result",
+    auditColDuration: "Duration",
+    auditTierRead: "read",
+    auditTierWrite: "write",
+    auditResAllow: "allow",
+    auditResDeny: "deny",
+    auditResErr: "error",
+    auditEmpty: "No tool audit entries recorded yet",
+    auditEmptyFiltered: "No entries match the active filter",
+    auditPrevPage: "Prev",
+    auditNextPage: "Next",
+    auditPageSizeUnit: "/ page",
+    auditPagePrefix: "Page",
+    auditPageSuffix: "",
+    auditShowingUnit: "items",
+    auditCappedPrefix: "latest",
+    storageTitle: "Local DB & Storage Usage",
+    storageTotalPrefix: "Total",
+    storageTasksDb: "Tasks & Processes DB (tasks.db)",
+    storageOAuthDb: "OAuth Credentials DB (oauth.db)",
+    storageLogs: "Audit & Task Logs",
+    storageCleanable: "Safe to Clean",
+    storageRunning: "running",
+    storageFinished: "finished",
+    storageStopped: "stopped",
+    storageActiveClients: "active clients",
+    storageRevokedClients: "revoked",
+    storageOAuthAudit: "OAuth audit",
+    storageAuditFile: "Audit",
+    storageTaskLogs: "Task logs",
+    storageCleanableFiles: "cleanable files",
+    storageProtectedPrefix: "Protected core",
+    storageVacuumHint: "plus SQLite VACUUM reclaim",
+    cleanupAllBtn: "Clean All Cleanable History",
+    cleanupAuditBtn: "Clear Audit Logs Only",
+    cleanupDbBtn: "Prune History DB & VACUUM",
+    cleanupTriggeredAll: "Triggered full history cleanup; plugin host will finish and refresh in a few seconds...",
+    cleanupTriggeredAudit: "Triggered audit log cleanup; plugin host will finish and refresh shortly...",
+    cleanupTriggeredDb: "Triggered DB history prune & VACUUM; plugin host will finish and refresh shortly...",
+    cleanupDonePrefix: "Last cleanup finished",
+    cleanupFreedLabel: "Freed",
+    cleanupDetailTasks: "tasks",
+    cleanupDetailProcs: "processes",
+    cleanupDetailLogs: "log files",
+    cleanupDetailOAuth: "OAuth history rows",
+    cleanupFailedPrefix: "Cleanup failed",
+    storageSafetyNote: "Safety: cleanup removes only finished task/process rows, historical logs, tool audit logs, and expired/revoked OAuth history with SQLite VACUUM. Active OAuth credentials, config files, and running tasks are never touched.",
     toolsTitle: "Tools Exposed to Magpie Agents (/mcp/magpie/tools)",
     toolsHint: "Tick target agents under Library -> MCP -> gemini-use to invoke these tools directly in chat:",
     toolStatus: "Inspect Tailscale Funnel, OAuth daemon health, and pairing state (always callable).",
@@ -193,11 +327,16 @@ const POLL_INTERVAL_MS = 4000;
 const state = {
   lang: "zh",
   platform: "unix",
+  auditFilter: "all",
+  auditPage: 1,
+  auditPageSize: 10,
   launchMode: "managed",
-  autoStart: false,
+  autoStart: true,
   pairTriggerAt: undefined,
   revokeTriggerAt: undefined,
   revokeReopenPair: false,
+  cleanupTriggerAt: undefined,
+  cleanupScope: "all",
   funnelPort: 443,
   remotePort: DEFAULT_REMOTE_PORT,
   readOnlyMode: false,
@@ -209,6 +348,10 @@ let countdownTimer = null;
 let lastSnapshot = null;
 let snapshotMissing = false;
 let lastLoadedDate = null;
+let pendingCleanupSince = 0;
+let loadSeq = 0;
+let isLoadingStatus = false;
+let consecutiveLoadErrors = 0;
 
 function pickLang(rawLang) {
   if (typeof rawLang === "string" && rawLang.toLowerCase().startsWith("zh")) {
@@ -230,6 +373,12 @@ function applyTranslations() {
       el.textContent = dict[key];
     }
   });
+  const pageSizeEl = document.getElementById("audit-page-size");
+  if (pageSizeEl) {
+    Array.from(pageSizeEl.options).forEach((opt) => {
+      opt.textContent = `${opt.value} ${dict.auditPageSizeUnit}`;
+    });
+  }
   renderLiveStatus();
 }
 
@@ -310,6 +459,28 @@ function formatClock(date) {
   return `${hh}:${mm}:${ss}`;
 }
 
+function formatBytes(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "--";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatAuditTime(isoStr) {
+  if (typeof isoStr !== "string" || !isoStr) return "--";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr.slice(0, 19);
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${mo}-${dd} ${formatClock(d)}`;
+}
+
+function setText(id, value) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = value;
+}
+
 function setTile(tileId, tileState, titleText, metaText) {
   const tile = document.getElementById(tileId);
   const textEl = document.getElementById(`${tileId}-text`);
@@ -317,6 +488,233 @@ function setTile(tileId, tileState, titleText, metaText) {
   if (tile) tile.setAttribute("data-state", tileState);
   if (textEl) textEl.textContent = titleText;
   if (metaEl) metaEl.textContent = metaText;
+}
+
+function renderAuditSection(snap) {
+  const dict = getDict();
+  const audit = snap && typeof snap.audit === "object" ? snap.audit : null;
+  const tbody = document.getElementById("audit-tbody");
+  const topRow = document.getElementById("audit-top-actions");
+  const pageInfoEl = document.getElementById("audit-page-info");
+  const prevBtn = document.getElementById("btn-audit-prev");
+  const nextBtn = document.getElementById("btn-audit-next");
+
+  if (!audit) {
+    setText("audit-kpi-24h", "--");
+    setText("audit-kpi-24h-meta", "");
+    setText("audit-kpi-rw", "--");
+    setText("audit-kpi-rw-meta", "");
+    setText("audit-kpi-issues", "--");
+    setText("audit-kpi-issues-meta", "");
+    setText("audit-kpi-avg", "--");
+    setText("audit-kpi-avg-meta", "");
+    if (pageInfoEl) pageInfoEl.textContent = "";
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    if (topRow) {
+      topRow.replaceChildren();
+      topRow.classList.add("hidden");
+    }
+    if (tbody) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "audit-empty";
+      td.textContent = dict.auditEmpty;
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+    }
+    return;
+  }
+
+  const last24h = typeof audit.last24hCalls === "number" ? audit.last24hCalls : 0;
+  const totalParsed = typeof audit.totalParsed === "number" ? audit.totalParsed : 0;
+  const readCalls = typeof audit.readCalls === "number" ? audit.readCalls : 0;
+  const writeCalls = typeof audit.writeCalls === "number" ? audit.writeCalls : 0;
+  const deniedCalls = typeof audit.deniedCalls === "number" ? audit.deniedCalls : 0;
+  const errorCalls = typeof audit.errorCalls === "number" ? audit.errorCalls : 0;
+  const avgMs = typeof audit.avgDurationMs === "number" ? audit.avgDurationMs : 0;
+
+  setText("audit-kpi-24h", `${last24h}`);
+  setText("audit-kpi-24h-meta", `${dict.auditTotalPrefix}: ${totalParsed} ${dict.auditCallsUnit}`);
+  setText("audit-kpi-rw", `${readCalls} / ${writeCalls}`);
+  setText("audit-kpi-rw-meta", `${dict.auditReadLabel} ${readCalls} · ${dict.auditWriteLabel} ${writeCalls}`);
+  setText("audit-kpi-issues", `${deniedCalls} / ${errorCalls}`);
+  setText("audit-kpi-issues-meta", `${dict.auditDeniedLabel} ${deniedCalls} · ${dict.auditErrorLabel} ${errorCalls}`);
+  setText("audit-kpi-avg", totalParsed > 0 ? `${avgMs} ms` : "--");
+  setText(
+    "audit-kpi-avg-meta",
+    audit.lastCallAt ? `${dict.auditLastCallPrefix}: ${formatAuditTime(audit.lastCallAt)}` : dict.auditNoCallsYet
+  );
+
+  if (topRow) {
+    const topActions = Array.isArray(audit.topActions) ? audit.topActions : [];
+    if (topActions.length === 0) {
+      topRow.replaceChildren();
+      topRow.classList.add("hidden");
+    } else {
+      const pills = topActions.map((item) => {
+        const span = document.createElement("span");
+        span.className = "audit-pill";
+        span.textContent = `${item.action} ×${item.count} (${item.avgDurationMs}ms)`;
+        return span;
+      });
+      topRow.replaceChildren(...pills);
+      topRow.classList.remove("hidden");
+    }
+  }
+
+  if (tbody) {
+    const allEntries = Array.isArray(audit.recent) ? audit.recent : [];
+    const filtered = allEntries.filter((entry) => {
+      if (state.auditFilter === "write") return entry.tier === "write";
+      if (state.auditFilter === "issues") return entry.decision === "deny" || entry.isError === true;
+      return true;
+    });
+
+    const pageSize = Math.max(1, Number(state.auditPageSize) || 10);
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (state.auditPage > totalPages) state.auditPage = totalPages;
+    if (state.auditPage < 1) state.auditPage = 1;
+
+    if (prevBtn) prevBtn.disabled = filtered.length === 0 || state.auditPage <= 1;
+    if (nextBtn) nextBtn.disabled = filtered.length === 0 || state.auditPage >= totalPages;
+
+    if (pageInfoEl) {
+      if (filtered.length === 0) {
+        pageInfoEl.textContent = `0 ${dict.auditShowingUnit}`;
+      } else {
+        const pageLabel = `${dict.auditPagePrefix} ${state.auditPage} / ${totalPages}${dict.auditPageSuffix ? ` ${dict.auditPageSuffix}` : ""}`;
+        const cappedNote =
+          totalParsed > allEntries.length && state.auditFilter === "all"
+            ? `（${dict.auditCappedPrefix} ${allEntries.length} / ${totalParsed}）`
+            : "";
+        pageInfoEl.textContent = `${pageLabel} · ${filtered.length} ${dict.auditShowingUnit}${cappedNote}`;
+      }
+    }
+
+    if (filtered.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "audit-empty";
+      td.textContent = allEntries.length === 0 ? dict.auditEmpty : dict.auditEmptyFiltered;
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+
+    const startIdx = (state.auditPage - 1) * pageSize;
+    const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+
+    const rows = pageItems.map((entry) => {
+      const tr = document.createElement("tr");
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "audit-time-cell";
+      tdTime.textContent = formatAuditTime(entry.ts);
+      tr.appendChild(tdTime);
+
+      const tdAction = document.createElement("td");
+      tdAction.className = "audit-action-cell";
+      tdAction.textContent = entry.action || "--";
+      tr.appendChild(tdAction);
+
+      const tdTier = document.createElement("td");
+      const tierTag = document.createElement("span");
+      const isWrite = entry.tier === "write";
+      tierTag.className = `tag ${isWrite ? "tag-write" : "tag-read"}`;
+      tierTag.textContent = isWrite ? dict.auditTierWrite : dict.auditTierRead;
+      tdTier.appendChild(tierTag);
+      tr.appendChild(tdTier);
+
+      const tdRes = document.createElement("td");
+      const resTag = document.createElement("span");
+      if (entry.decision === "deny") {
+        resTag.className = "tag tag-deny";
+        resTag.textContent = entry.reasonCode ? `${dict.auditResDeny} (${entry.reasonCode})` : dict.auditResDeny;
+      } else if (entry.isError) {
+        resTag.className = "tag tag-err";
+        resTag.textContent = dict.auditResErr;
+      } else {
+        resTag.className = "tag tag-allow";
+        resTag.textContent = dict.auditResAllow;
+      }
+      tdRes.appendChild(resTag);
+      tr.appendChild(tdRes);
+
+      const tdDur = document.createElement("td");
+      tdDur.className = "audit-dur-cell";
+      tdDur.textContent = `${typeof entry.durationMs === "number" ? entry.durationMs : 0} ms`;
+      tr.appendChild(tdDur);
+
+      return tr;
+    });
+    tbody.replaceChildren(...rows);
+  }
+}
+
+function renderStorageSection(snap) {
+  const dict = getDict();
+  const storage = snap && typeof snap.storage === "object" ? snap.storage : null;
+  const feedbackEl = document.getElementById("cleanup-feedback");
+
+  if (!storage) {
+    setText("storage-total-badge", "--");
+    setText("storage-tasks-db", "--");
+    setText("storage-tasks-db-meta", "");
+    setText("storage-oauth-db", "--");
+    setText("storage-oauth-db-meta", "");
+    setText("storage-logs", "--");
+    setText("storage-logs-meta", "");
+    setText("storage-cleanable", "--");
+    setText("storage-cleanable-meta", "");
+    return;
+  }
+
+  const bd = storage.breakdown || {};
+  const counts = storage.counts || {};
+  const logsTotal = (bd.auditLogsBytes || 0) + (bd.taskLogsBytes || 0);
+
+  setText("storage-total-badge", `${dict.storageTotalPrefix}: ${formatBytes(storage.totalBytes)}`);
+  setText("storage-tasks-db", formatBytes(bd.tasksDbBytes));
+  setText(
+    "storage-tasks-db-meta",
+    `${dict.storageRunning} ${counts.runningTasks || 0} · ${dict.storageFinished} ${counts.finishedTasks || 0} · ${dict.storageStopped} ${counts.stoppedProcesses || 0}`
+  );
+
+  setText("storage-oauth-db", formatBytes(bd.oauthDbBytes));
+  setText(
+    "storage-oauth-db-meta",
+    `${dict.storageActiveClients} ${counts.activeOAuthClients || 0} · ${dict.storageRevokedClients} ${counts.revokedOAuthClients || 0} · ${dict.storageOAuthAudit} ${counts.oauthAuditRows || 0}`
+  );
+
+  setText("storage-logs", formatBytes(logsTotal));
+  setText(
+    "storage-logs-meta",
+    `${dict.storageAuditFile} ${formatBytes(bd.auditLogsBytes)} · ${dict.storageTaskLogs} ${formatBytes(bd.taskLogsBytes)} (${dict.storageCleanableFiles}: ${counts.cleanableLogFiles || 0})`
+  );
+
+  setText("storage-cleanable", formatBytes(storage.cleanableBytes));
+  setText(
+    "storage-cleanable-meta",
+    `${dict.storageProtectedPrefix} ${formatBytes(storage.protectedBytes)} · ${dict.storageVacuumHint}`
+  );
+
+  const lastCleanup = snap && typeof snap.lastCleanup === "object" ? snap.lastCleanup : null;
+  if (feedbackEl && lastCleanup && typeof lastCleanup.at === "number") {
+    if (lastCleanup.at >= pendingCleanupSince) {
+      pendingCleanupSince = 0;
+      const clock = formatClock(new Date(lastCleanup.at));
+      if (lastCleanup.ok) {
+        feedbackEl.className = "hint-sm cleanup-feedback-ok";
+        feedbackEl.textContent = `${dict.cleanupDonePrefix} (${clock})：${dict.cleanupFreedLabel} ${formatBytes(lastCleanup.freedBytes)} · ${dict.cleanupDetailTasks} ${lastCleanup.deletedTasks || 0} · ${dict.cleanupDetailProcs} ${lastCleanup.deletedProcesses || 0} · ${dict.cleanupDetailLogs} ${lastCleanup.deletedLogFiles || 0} · ${dict.cleanupDetailOAuth} ${lastCleanup.prunedOAuthRows || 0}`;
+      } else {
+        feedbackEl.className = "hint-sm cleanup-feedback-err";
+        feedbackEl.textContent = `${dict.cleanupFailedPrefix} (${clock}): ${lastCleanup.message || "unknown error"}`;
+      }
+    }
+  }
 }
 
 function renderLiveStatus() {
@@ -339,17 +737,34 @@ function renderLiveStatus() {
     setTile("status-pairing", "idle", dict.pairingOffline, dict.pairingOfflineMeta);
     setTile("status-mcp", "idle", dict.mcpOffline, dict.mcpOfflineMeta);
     if (mcpRow) mcpRow.classList.add("hidden");
+    renderAuditSection(null);
+    renderStorageSection(null);
     return;
   }
 
   const snap = lastSnapshot;
+  // Audit logs and local DB storage are readable from disk even when the OAuth daemon is offline
+  renderAuditSection(snap);
+  renderStorageSection(snap);
+
   const svc = snap.service || {};
   const oauth = snap.oauth || {};
   const mcp = snap.mcp || {};
   const port = typeof snap.remotePort === "number" ? snap.remotePort : state.remotePort;
 
   if (svc.ok !== true) {
-    setTile("status-service", "idle", dict.serviceOffline, `${dict.serviceMetaPort} ${port} · ${dict.serviceOfflineMeta}`);
+    const diagParts = [`${dict.serviceMetaPort} ${port}`];
+    const rec = svc.reconcile && typeof svc.reconcile === "object" ? svc.reconcile : null;
+    if (rec && rec.reason) {
+      diagParts.push(rec.reason);
+    } else if (rec && rec.action === "starting") {
+      diagParts.push(state.lang === "zh" ? "正在自动拉起服务…" : "Starting service...");
+    } else if (typeof svc.probeError === "string" && svc.probeError) {
+      diagParts.push(`${svc.probeError} · ${dict.serviceOfflineMeta}`);
+    } else {
+      diagParts.push(dict.serviceOfflineMeta);
+    }
+    setTile("status-service", "idle", dict.serviceOffline, diagParts.join(" · "));
     setTile("status-oauth", "idle", dict.oauthOffline, dict.oauthOfflineMeta);
     setTile("status-pairing", "idle", dict.pairingOffline, dict.pairingOfflineMeta);
     setTile("status-mcp", "idle", dict.mcpOffline, dict.mcpOfflineMeta);
@@ -442,41 +857,69 @@ function renderLiveStatus() {
   }
 }
 
-function loadLiveStatusScript() {
-  return new Promise((resolve) => {
-    const existing = document.getElementById("gu-live-status-script");
-    if (existing) existing.remove();
+function loadLiveStatusScript(opts) {
+  const manual = Boolean(opts && opts.manual);
+  if (isLoadingStatus && !manual) {
+    return Promise.resolve();
+  }
+  isLoadingStatus = true;
 
-    const script = document.createElement("script");
-    script.id = "gu-live-status-script";
-    script.src = `live-status.js?t=${Date.now()}`;
-    script.async = true;
-    script.onload = () => {
-      const snap = window.__GEMINI_USE_LIVE_STATUS__;
-      if (snap && typeof snap === "object") {
-        lastSnapshot = snap;
-        snapshotMissing = false;
+  const refreshBtn = document.getElementById("btn-refresh-status");
+  if (manual && refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = getDict().refreshingBtn;
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutId);
+      isLoadingStatus = false;
+      if (manual && refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = getDict().refreshBtn;
+      }
+      if (ok) {
+        consecutiveLoadErrors = 0;
+        const snap = window.__GEMINI_USE_LIVE_STATUS__;
+        if (snap && typeof snap === "object") {
+          lastSnapshot = snap;
+          snapshotMissing = false;
+        } else if (!lastSnapshot) {
+          snapshotMissing = true;
+        }
       } else {
-        snapshotMissing = true;
+        consecutiveLoadErrors += 1;
+        if (!lastSnapshot || consecutiveLoadErrors >= 2) {
+          snapshotMissing = true;
+        } else {
+          setTimeout(() => void loadLiveStatusScript(), 800);
+        }
       }
       lastLoadedDate = new Date();
       renderLiveStatus();
       resolve();
     };
-    script.onerror = () => {
-      snapshotMissing = true;
-      lastLoadedDate = new Date();
-      renderLiveStatus();
-      resolve();
-    };
+
+    const existing = document.getElementById("gu-live-status-script");
+    if (existing) existing.remove();
+
+    const script = document.createElement("script");
+    script.id = "gu-live-status-script";
+    script.src = `live-status.js?t=${Date.now()}&n=${++loadSeq}`;
+    script.async = true;
+    script.onload = () => finish(true);
+    script.onerror = () => finish(false);
+
+    const timeoutId = setTimeout(() => finish(false), 4000);
     document.head.appendChild(script);
   });
 }
 
 function isPageVisible() {
-  if (document.hidden) return false;
-  if (window.magpie && window.magpie.visible === false) return false;
-  return true;
+  return !document.hidden;
 }
 
 function startStatusPolling() {
@@ -516,6 +959,10 @@ function buildOptionsPayload() {
     payload.revokeTriggerAt = state.revokeTriggerAt;
     payload.revokeReopenPair = Boolean(state.revokeReopenPair);
   }
+  if (typeof state.cleanupTriggerAt === "number" && state.cleanupTriggerAt > 0) {
+    payload.cleanupTriggerAt = state.cleanupTriggerAt;
+    payload.cleanupScope = state.cleanupScope;
+  }
   return payload;
 }
 
@@ -547,10 +994,29 @@ async function copyText(text) {
   }
 }
 
+function triggerCleanup(scope) {
+  const dict = getDict();
+  const feedbackEl = document.getElementById("cleanup-feedback");
+  const now = Date.now();
+  state.cleanupScope = scope;
+  state.cleanupTriggerAt = now;
+  pendingCleanupSince = now;
+  if (feedbackEl) {
+    feedbackEl.className = "hint-sm";
+    feedbackEl.textContent =
+      scope === "audit"
+        ? dict.cleanupTriggeredAudit
+        : scope === "db"
+          ? dict.cleanupTriggeredDb
+          : dict.cleanupTriggeredAll;
+  }
+  scheduleSaveOptions(1100);
+}
+
 function bindEvents() {
   const refreshBtn = document.getElementById("btn-refresh-status");
   refreshBtn.addEventListener("click", () => {
-    void loadLiveStatusScript();
+    void loadLiveStatusScript({ manual: true });
   });
 
   document.addEventListener("visibilitychange", () => {
@@ -620,6 +1086,13 @@ function bindEvents() {
     scheduleSaveOptions(1100);
   });
 
+  const cleanupAllBtn = document.getElementById("btn-cleanup-all");
+  const cleanupAuditBtn = document.getElementById("btn-cleanup-audit");
+  const cleanupDbBtn = document.getElementById("btn-cleanup-db");
+  if (cleanupAllBtn) cleanupAllBtn.addEventListener("click", () => triggerCleanup("all"));
+  if (cleanupAuditBtn) cleanupAuditBtn.addEventListener("click", () => triggerCleanup("audit"));
+  if (cleanupDbBtn) cleanupDbBtn.addEventListener("click", () => triggerCleanup("db"));
+
   const funnelEl = document.getElementById("opt-funnel-port");
   const remoteEl = document.getElementById("opt-remote-port");
   const roEl = document.getElementById("opt-readonly");
@@ -650,14 +1123,55 @@ function bindEvents() {
     scheduleSaveOptions();
   });
 
-  document.querySelectorAll(".tab").forEach((btn) => {
+  document.querySelectorAll(".tab[data-platform]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
+      document.querySelectorAll(".tab[data-platform]").forEach((t) => t.classList.remove("active"));
       btn.classList.add("active");
       state.platform = btn.getAttribute("data-platform") || "unix";
       renderCommands();
     });
   });
+
+  document.querySelectorAll(".tab[data-audit-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab[data-audit-filter]").forEach((t) => t.classList.remove("active"));
+      btn.classList.add("active");
+      state.auditFilter = btn.getAttribute("data-audit-filter") || "all";
+      state.auditPage = 1;
+      renderAuditSection(lastSnapshot);
+    });
+  });
+
+  const auditPrevBtn = document.getElementById("btn-audit-prev");
+  const auditNextBtn = document.getElementById("btn-audit-next");
+  const auditPageSizeEl = document.getElementById("audit-page-size");
+
+  if (auditPrevBtn) {
+    auditPrevBtn.addEventListener("click", () => {
+      if (state.auditPage > 1) {
+        state.auditPage -= 1;
+        renderAuditSection(lastSnapshot);
+      }
+    });
+  }
+
+  if (auditNextBtn) {
+    auditNextBtn.addEventListener("click", () => {
+      state.auditPage += 1;
+      renderAuditSection(lastSnapshot);
+    });
+  }
+
+  if (auditPageSizeEl) {
+    auditPageSizeEl.addEventListener("change", () => {
+      const val = Number(auditPageSizeEl.value);
+      if (val === 10 || val === 20 || val === 50) {
+        state.auditPageSize = val;
+        state.auditPage = 1;
+        renderAuditSection(lastSnapshot);
+      }
+    });
+  }
 
   document.querySelectorAll(".copy-btn[data-target]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -679,6 +1193,7 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  startStatusPolling();
   if (window.magpie?.ready) {
     await window.magpie.ready;
     if (window.magpie.theme?.lang) {
@@ -709,6 +1224,16 @@ async function init() {
         }
         if (typeof saved.revokeReopenPair === "boolean") {
           state.revokeReopenPair = saved.revokeReopenPair;
+        }
+        if (typeof saved.cleanupTriggerAt === "number" && saved.cleanupTriggerAt > 0) {
+          state.cleanupTriggerAt = saved.cleanupTriggerAt;
+        }
+        if (
+          saved.cleanupScope === "all" ||
+          saved.cleanupScope === "audit" ||
+          saved.cleanupScope === "db"
+        ) {
+          state.cleanupScope = saved.cleanupScope;
         }
         if (saved.funnelPort === 443 || saved.funnelPort === 8443 || saved.funnelPort === 10000) {
           state.funnelPort = saved.funnelPort;

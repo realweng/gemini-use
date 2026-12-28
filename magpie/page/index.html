@@ -162,6 +162,122 @@
       </div>
     </section>
 
+    <!-- Real-Time Tool Call Activity & Audit Logs -->
+    <section class="card" id="panel-audit">
+      <div class="card-head">
+        <h2 data-i18n="auditTitle">实时工具调用与审计日志</h2>
+        <div class="platform-tabs" role="tablist">
+          <button type="button" class="tab active" data-audit-filter="all" data-i18n="auditFilterAll">全部</button>
+          <button type="button" class="tab" data-audit-filter="write" data-i18n="auditFilterWrite">仅写入/执行</button>
+          <button type="button" class="tab" data-audit-filter="issues" data-i18n="auditFilterIssues">拒绝/异常</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="auditKpi24h">近 24 小时调用</div>
+          <div class="kpi-value" id="audit-kpi-24h">--</div>
+          <div class="kpi-meta" id="audit-kpi-24h-meta"></div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="auditKpiRW">读 / 写调用分布</div>
+          <div class="kpi-value" id="audit-kpi-rw">--</div>
+          <div class="kpi-meta" id="audit-kpi-rw-meta"></div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="auditKpiIssues">拒绝 / 异常</div>
+          <div class="kpi-value" id="audit-kpi-issues">--</div>
+          <div class="kpi-meta" id="audit-kpi-issues-meta"></div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="auditKpiAvg">平均耗时</div>
+          <div class="kpi-value" id="audit-kpi-avg">--</div>
+          <div class="kpi-meta" id="audit-kpi-avg-meta"></div>
+        </div>
+      </div>
+
+      <div class="audit-top-row hidden" id="audit-top-actions"></div>
+
+      <div class="audit-table-wrap">
+        <table class="audit-table">
+          <thead>
+            <tr>
+              <th data-i18n="auditColTime">时间</th>
+              <th data-i18n="auditColAction">工具动作</th>
+              <th data-i18n="auditColTier">层级</th>
+              <th data-i18n="auditColResult">结果</th>
+              <th data-i18n="auditColDuration">耗时</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody">
+            <tr>
+              <td colspan="5" class="audit-empty" data-i18n="auditEmpty">暂无工具调用审计记录</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="audit-pagination" id="audit-pagination">
+        <span class="audit-page-info" id="audit-page-info"></span>
+        <div class="audit-page-controls">
+          <select id="audit-page-size" class="audit-page-size" aria-label="Page size">
+            <option value="10">10 条/页</option>
+            <option value="20">20 条/页</option>
+            <option value="50">50 条/页</option>
+          </select>
+          <button type="button" class="copy-btn" id="btn-audit-prev" data-i18n="auditPrevPage">上一页</button>
+          <button type="button" class="copy-btn" id="btn-audit-next" data-i18n="auditNextPage">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Local DB & Storage Usage + Manual Cleanup -->
+    <section class="card" id="panel-storage">
+      <div class="card-head">
+        <h2 data-i18n="storageTitle">本地数据库与存储占用</h2>
+        <span class="badge" id="storage-total-badge">--</span>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="storageTasksDb">任务与进程 DB (tasks.db)</div>
+          <div class="kpi-value" id="storage-tasks-db">--</div>
+          <div class="kpi-meta" id="storage-tasks-db-meta"></div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="storageOAuthDb">OAuth 凭证 DB (oauth.db)</div>
+          <div class="kpi-value" id="storage-oauth-db">--</div>
+          <div class="kpi-meta" id="storage-oauth-db-meta"></div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="storageLogs">审计与任务日志</div>
+          <div class="kpi-value" id="storage-logs">--</div>
+          <div class="kpi-meta" id="storage-logs-meta"></div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-label" data-i18n="storageCleanable">可安全清理估算</div>
+          <div class="kpi-value" id="storage-cleanable">--</div>
+          <div class="kpi-meta" id="storage-cleanable-meta"></div>
+        </div>
+      </div>
+
+      <div class="action-row storage-actions">
+        <button type="button" class="primary-btn" id="btn-cleanup-all" data-i18n="cleanupAllBtn">
+          一键清理全部历史数据
+        </button>
+        <button type="button" class="copy-btn" id="btn-cleanup-audit" data-i18n="cleanupAuditBtn">
+          仅清空审计日志
+        </button>
+        <button type="button" class="copy-btn" id="btn-cleanup-db" data-i18n="cleanupDbBtn">
+          仅清理历史任务 / DB 并压缩
+        </button>
+      </div>
+      <p id="cleanup-feedback" class="hint-sm"></p>
+      <p class="hint-sm storage-safety-note" data-i18n="storageSafetyNote">
+        安全保护：清理仅删除已结束任务/进程记录、历史日志、工具审计日志及已过期/吊销的 OAuth 历史并执行 SQLite VACUUM，绝不影响当前活跃的 OAuth 授权、配置文件与运行中任务。
+      </p>
+    </section>
+
     <section class="card">
       <h2 data-i18n="toolsTitle">已暴露给 Magpie Agent 的工具（/mcp/magpie/tools）</h2>
       <p class="hint" data-i18n="toolsHint">

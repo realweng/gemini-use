@@ -1,5 +1,7 @@
 # gemini-use
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 [English](./README.md) | **简体中文**
 
 **为官方 Gemini App 打造安全、合规的本地开发运行时 —— 0 反代、0 Hack、多平台、跨设备直连。**
@@ -450,3 +452,7 @@ foreach ($dir in @("$env:USERPROFILE\.agents\skills\gemini-use-routing", "$env:U
 - `GEMINI_USE_OAUTH` / `GEMINI_USE_PUBLIC_URL` / `GEMINI_USE_OAUTH_REDIRECT_URIS` / `GEMINI_USE_OAUTH_CLIENT_ID` / `GEMINI_USE_OAUTH_CLIENT_SECRET` / `GEMINI_USE_TAILSCALE_BIN` 远程 OAuth 2.0 与 Tailscale Funnel 配置项
 
 更完整的架构设计与接口规格可以看 [`docs/DESIGN.md`](./docs/DESIGN.md)。
+
+## 许可证
+
+[MIT + No Capture License (MITNC-1.1)](./LICENSE)

@@ -1,7 +1,7 @@
 {
   "name": "gemini-use",
   "version": "0.12.0",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "The local prosthetic body for Gemini App — cross-platform MCP runtime for standalone local coding agent loops (atomic FS, stateful shell, background dev servers, Git checkpoints/worktrees, executable ~/.agents skills, multi-agent orchestration & MCP proxy)",
   "type": "module",
   "engines": {

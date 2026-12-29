@@ -1,5 +1,7 @@
 # gemini-use
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **English** | [简体中文](./README.zh-CN.md)
 
 **Give official Gemini App a secure, local coding runtime — no proxies, no hacks, cross-platform & cross-device.**
@@ -447,3 +449,7 @@ This repo ships a ready-to-use Agent Skill at [`skills/gemini-use-routing/SKILL.
 - `GEMINI_USE_OAUTH` / `GEMINI_USE_PUBLIC_URL` / `GEMINI_USE_OAUTH_REDIRECT_URIS` / `GEMINI_USE_OAUTH_CLIENT_ID` / `GEMINI_USE_OAUTH_CLIENT_SECRET` / `GEMINI_USE_TAILSCALE_BIN` Remote OAuth 2.0 and Tailscale Funnel options
 
 See [`docs/DESIGN.md`](./docs/DESIGN.md) for full architecture specifications.
+
+## License
+
+[MIT + No Capture License (MITNC-1.1)](./LICENSE)

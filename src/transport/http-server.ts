@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { loadGlobalConfig } from "../config/loader.js";
 import { createMcpServerForRuntime, type RuntimeCore } from "../server.js";
 import { startAdminIpcServer, type AdminIpcServerHandle } from "./admin-ipc.js";
 import { safeEqual } from "./oauth-crypto.js";
@@ -247,6 +248,7 @@ export async function startHttpDaemon(
           activeSessions: sessions.size,
           activeTasks: core.taskManager.getActiveCount(),
           activeProcesses: core.processRegistry.getActiveCount(),
+          mcpProxy: core.mcpProxy.getRedactedSummary(),
           ...core.processRegistry.getProvenance(),
         });
         return;
@@ -395,9 +397,16 @@ export async function startHttpDaemon(
   const stateDir = options.stateDir ?? core.config.runtime.stateDir;
   const adminIpc: AdminIpcServerHandle = await startAdminIpcServer({
     stateDir,
+    configPath: core.configPath,
     oauth,
     permissionEngine: core.permissionEngine,
     getActiveSessionCount: () => sessions.size,
+    onReloadMcpProxy: async ({ serverId }) => {
+      const fresh = loadGlobalConfig({ configPath: core.configPath });
+      core.config.mcpServers = fresh.mcpServers;
+      await core.mcpProxy.reloadConfigs(fresh.mcpServers, { forceServerId: serverId });
+      return core.mcpProxy.getRedactedSummary();
+    },
   });
 
   const close = async () => {

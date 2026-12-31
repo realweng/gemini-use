@@ -732,3 +732,37 @@ body {
 .cleanup-feedback-err {
   color: var(--gu-err);
 }
+
+/* Third-Party MCP Proxy Panel */
+.mcp-proxy-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mcp-proxy-table-wrap {
+  margin-top: 8px;
+}
+
+.mcp-proxy-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mcp-proxy-err {
+  display: block;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--gu-err);
+  white-space: normal;
+  word-break: break-word;
+  max-width: 320px;
+}
+
+.primary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

@@ -131,9 +131,8 @@ export interface LoadConfigOptions {
   cwd?: string;
 }
 
-export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig {
+export function resolveGlobalConfigPath(options: LoadConfigOptions = {}): string {
   const env = options.env ?? process.env;
-  const cwd = options.cwd ?? process.cwd();
   const defaultDotConfig = path.join(os.homedir(), ".config", "gemini-use", "config.yaml");
   const winAppDataConfig =
     process.platform === "win32" && env.APPDATA
@@ -144,9 +143,13 @@ export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig 
       ? winAppDataConfig
       : defaultDotConfig;
 
-  const configPath = expandHome(
-    options.configPath ?? env.GEMINI_USE_CONFIG ?? fallbackConfigPath
-  );
+  return path.resolve(expandHome(options.configPath ?? env.GEMINI_USE_CONFIG ?? fallbackConfigPath));
+}
+
+export function loadGlobalConfig(options: LoadConfigOptions = {}): GlobalConfig {
+  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const configPath = resolveGlobalConfigPath(options);
 
   const fileCfg = readYamlFile(configPath) ?? {};
   const fileRuntime = (fileCfg.runtime ?? {}) as Record<string, unknown>;

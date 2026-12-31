@@ -72,6 +72,31 @@ const I18N = {
     managedNote1: "已验证 Magpie 沙盒可直接访问 macOS 登录钥匙串、SSH 代理（~/.ssh 与 ssh-agent）以及内外网 Git 仓库，日常开发默认使用此模式即可。",
     managedNote2: "托管拉起的服务生命周期随 Magpie 启停（若本机已有独立 OS 服务在运行则自动复用且不受退出影响）。",
     managedNote3: "8 位一次性配对码不在页面常驻显示，点击配对后会通过浏览器向导与系统桌面通知安全展示。",
+    mcpProxyTitle: "第三方 MCP 纳管",
+    mcpProxyHint: "将第三方 HTTP 或本地 stdio MCP 纳管进 gemini-use，供 Gemini App 直接调用。密钥仅通过本机临时浏览器配置页直接写入 config.yaml（0600 权限），不经过 Magpie 选项存储。",
+    mcpProxyOpenEditorBtn: "新增 / 管理第三方 MCP（浏览器安全编辑）",
+    mcpProxyReconnectAllBtn: "全部重连",
+    mcpProxyColId: "服务 ID",
+    mcpProxyColTransport: "类型",
+    mcpProxyColStatus: "连接与工具数",
+    mcpProxyColActions: "操作",
+    mcpProxyEmpty: "尚未纳管第三方 MCP，点击上方按钮在浏览器中安全新增",
+    mcpProxyExposureGrouped: "grouped · 热重载即用",
+    mcpProxyExposureFlat: "flat · 新增后需刷新会话",
+    mcpProxyExposureUnknown: "暴露模式：待检测",
+    mcpProxyServersUnit: "个服务",
+    mcpProxyToolsUnit: "个工具",
+    mcpProxyConnected: "已连接",
+    mcpProxyDisabled: "已禁用",
+    mcpProxyFailed: "连接失败",
+    mcpProxyOffline: "未连接 / 守护未运行",
+    mcpProxyEnable: "启用",
+    mcpProxyDisable: "禁用",
+    mcpProxyReconnect: "重连",
+    mcpProxyEdit: "编辑",
+    mcpProxyTriggeredEditor: "正在启动本机临时配置页并在浏览器打开…",
+    mcpProxyTriggeredToggle: "正在更新启用状态并热重载下游 MCP…",
+    mcpProxyTriggeredReconnect: "正在触发下游 MCP 重连…",
     auditTitle: "实时工具调用与审计日志",
     auditFilterAll: "全部",
     auditFilterWrite: "仅写入/执行",
@@ -232,6 +257,31 @@ const I18N = {
     managedNote1: "Verified native access to macOS Keychain, ssh-agent (~/.ssh), and internal/external Git remotes inside Magpie's sandbox.",
     managedNote2: "Services launched by the plugin follow Magpie's lifecycle (an existing standalone OS service is reused and stays independent).",
     managedNote3: "One-time 8-char pairing passcodes are never kept on this page; they are shown securely via the browser guide and desktop notification.",
+    mcpProxyTitle: "Third-Party MCP Onboarding",
+    mcpProxyHint: "Mount third-party HTTP or local stdio MCP servers into gemini-use for Gemini App. Secrets are written directly to config.yaml (0600) via an ephemeral local browser editor, never stored in Magpie options.",
+    mcpProxyOpenEditorBtn: "Add / Manage MCPs (Secure Browser Editor)",
+    mcpProxyReconnectAllBtn: "Reconnect All",
+    mcpProxyColId: "Server ID",
+    mcpProxyColTransport: "Transport",
+    mcpProxyColStatus: "Status & Tools",
+    mcpProxyColActions: "Actions",
+    mcpProxyEmpty: "No third-party MCP servers configured yet. Use the button above to add one.",
+    mcpProxyExposureGrouped: "grouped · instant hot-reload",
+    mcpProxyExposureFlat: "flat · session refresh needed",
+    mcpProxyExposureUnknown: "Exposure: pending",
+    mcpProxyServersUnit: "server(s)",
+    mcpProxyToolsUnit: "tool(s)",
+    mcpProxyConnected: "Connected",
+    mcpProxyDisabled: "Disabled",
+    mcpProxyFailed: "Error",
+    mcpProxyOffline: "Disconnected / Offline",
+    mcpProxyEnable: "Enable",
+    mcpProxyDisable: "Disable",
+    mcpProxyReconnect: "Reconnect",
+    mcpProxyEdit: "Edit",
+    mcpProxyTriggeredEditor: "Opening ephemeral local MCP editor in your browser...",
+    mcpProxyTriggeredToggle: "Updating server state and hot-reloading...",
+    mcpProxyTriggeredReconnect: "Triggering downstream MCP reconnect...",
     auditTitle: "Live Tool Calls & Audit Logs",
     auditFilterAll: "All",
     auditFilterWrite: "Write / Exec",
@@ -337,6 +387,10 @@ const state = {
   revokeReopenPair: false,
   cleanupTriggerAt: undefined,
   cleanupScope: "all",
+  mcpActionTriggerAt: undefined,
+  mcpActionKind: undefined,
+  mcpActionServerId: undefined,
+  mcpActionEnabled: undefined,
   funnelPort: 443,
   remotePort: DEFAULT_REMOTE_PORT,
   readOnlyMode: false,
@@ -349,6 +403,7 @@ let lastSnapshot = null;
 let snapshotMissing = false;
 let lastLoadedDate = null;
 let pendingCleanupSince = 0;
+let pendingMcpActionSince = 0;
 let loadSeq = 0;
 let isLoadingStatus = false;
 let consecutiveLoadErrors = 0;
@@ -737,13 +792,15 @@ function renderLiveStatus() {
     setTile("status-pairing", "idle", dict.pairingOffline, dict.pairingOfflineMeta);
     setTile("status-mcp", "idle", dict.mcpOffline, dict.mcpOfflineMeta);
     if (mcpRow) mcpRow.classList.add("hidden");
+    renderMcpProxySection(null);
     renderAuditSection(null);
     renderStorageSection(null);
     return;
   }
 
   const snap = lastSnapshot;
-  // Audit logs and local DB storage are readable from disk even when the OAuth daemon is offline
+  // Third-party MCP summary, audit logs, and local DB storage are readable even when the OAuth daemon is offline
+  renderMcpProxySection(snap);
   renderAuditSection(snap);
   renderStorageSection(snap);
 
@@ -963,6 +1020,12 @@ function buildOptionsPayload() {
     payload.cleanupTriggerAt = state.cleanupTriggerAt;
     payload.cleanupScope = state.cleanupScope;
   }
+  if (typeof state.mcpActionTriggerAt === "number" && state.mcpActionTriggerAt > 0 && state.mcpActionKind) {
+    payload.mcpActionTriggerAt = state.mcpActionTriggerAt;
+    payload.mcpActionKind = state.mcpActionKind;
+    if (state.mcpActionServerId) payload.mcpActionServerId = state.mcpActionServerId;
+    if (typeof state.mcpActionEnabled === "boolean") payload.mcpActionEnabled = state.mcpActionEnabled;
+  }
   return payload;
 }
 
@@ -1011,6 +1074,154 @@ function triggerCleanup(scope) {
           : dict.cleanupTriggeredAll;
   }
   scheduleSaveOptions(1100);
+}
+
+function triggerMcpAction(kind, opts) {
+  const dict = getDict();
+  const feedbackEl = document.getElementById("mcp-proxy-feedback");
+  const now = Date.now();
+  state.mcpActionTriggerAt = now;
+  state.mcpActionKind = kind;
+  state.mcpActionServerId = opts && opts.serverId ? opts.serverId : undefined;
+  state.mcpActionEnabled = opts && typeof opts.enabled === "boolean" ? opts.enabled : undefined;
+  pendingMcpActionSince = now;
+  if (feedbackEl) {
+    feedbackEl.className = "hint-sm";
+    feedbackEl.textContent =
+      kind === "open_editor"
+        ? dict.mcpProxyTriggeredEditor
+        : kind === "toggle"
+          ? dict.mcpProxyTriggeredToggle
+          : dict.mcpProxyTriggeredReconnect;
+  }
+  scheduleSaveOptions(600);
+}
+
+function renderMcpProxySection(snap) {
+  const dict = getDict();
+  const mcpProxy = snap && typeof snap.mcpProxy === "object" ? snap.mcpProxy : null;
+  const exposureBadge = document.getElementById("mcp-proxy-exposure-badge");
+  const toolsBadge = document.getElementById("mcp-proxy-tools-badge");
+  const tbody = document.getElementById("mcp-proxy-tbody");
+  const feedbackEl = document.getElementById("mcp-proxy-feedback");
+  const openEditorBtn = document.getElementById("btn-mcp-open-editor");
+  const readOnly = Boolean(state.readOnlyMode || snap?.service?.readOnlyMode);
+
+  if (openEditorBtn) {
+    openEditorBtn.disabled = readOnly;
+  }
+
+  const servers = mcpProxy && Array.isArray(mcpProxy.servers) ? mcpProxy.servers : [];
+  const totalTools = mcpProxy && typeof mcpProxy.totalTools === "number" ? mcpProxy.totalTools : 0;
+
+  if (exposureBadge) {
+    if (mcpProxy?.toolExposure === "grouped") {
+      exposureBadge.textContent = dict.mcpProxyExposureGrouped;
+    } else if (mcpProxy?.toolExposure === "flat") {
+      exposureBadge.textContent = dict.mcpProxyExposureFlat;
+    } else {
+      exposureBadge.textContent = dict.mcpProxyExposureUnknown;
+    }
+  }
+  if (toolsBadge) {
+    toolsBadge.textContent = `${servers.length} ${dict.mcpProxyServersUnit} · ${totalTools} ${dict.mcpProxyToolsUnit}`;
+  }
+
+  const lastAction = snap && typeof snap.lastMcpAction === "object" ? snap.lastMcpAction : null;
+  if (feedbackEl && lastAction && typeof lastAction.at === "number" && lastAction.at >= pendingMcpActionSince) {
+    pendingMcpActionSince = 0;
+    const clock = formatClock(new Date(lastAction.at));
+    feedbackEl.className = lastAction.ok ? "hint-sm cleanup-feedback-ok" : "hint-sm cleanup-feedback-err";
+    feedbackEl.textContent = `${lastAction.message || ""} (${clock})`;
+  }
+
+  if (!tbody) return;
+  if (servers.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.className = "audit-empty";
+    td.textContent = dict.mcpProxyEmpty;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+
+  const rows = servers.map((srv) => {
+    const tr = document.createElement("tr");
+
+    const tdId = document.createElement("td");
+    tdId.className = "audit-action-cell";
+    tdId.textContent = srv.id || "--";
+    tr.appendChild(tdId);
+
+    const tdTrans = document.createElement("td");
+    const tTag = document.createElement("span");
+    tTag.className = "tag tag-read";
+    tTag.textContent = (srv.transport || "http").toUpperCase();
+    tdTrans.appendChild(tTag);
+    tr.appendChild(tdTrans);
+
+    const tdStatus = document.createElement("td");
+    const stTag = document.createElement("span");
+    if (srv.enabled === false) {
+      stTag.className = "tag tag-write";
+      stTag.textContent = dict.mcpProxyDisabled;
+    } else if (srv.connected) {
+      stTag.className = "tag tag-allow";
+      stTag.textContent = `${dict.mcpProxyConnected} · ${srv.toolCount || 0} ${dict.mcpProxyToolsUnit}`;
+    } else if (srv.error) {
+      stTag.className = "tag tag-err";
+      stTag.textContent = dict.mcpProxyFailed;
+    } else {
+      stTag.className = "tag tag-write";
+      stTag.textContent = dict.mcpProxyOffline;
+    }
+    tdStatus.appendChild(stTag);
+    if (srv.error) {
+      const errSpan = document.createElement("span");
+      errSpan.className = "mcp-proxy-err";
+      errSpan.textContent = srv.error;
+      tdStatus.appendChild(errSpan);
+    }
+    tr.appendChild(tdStatus);
+
+    const tdAct = document.createElement("td");
+    const wrap = document.createElement("div");
+    wrap.className = "mcp-proxy-actions";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "copy-btn";
+    toggleBtn.disabled = readOnly;
+    toggleBtn.textContent = srv.enabled === false ? dict.mcpProxyEnable : dict.mcpProxyDisable;
+    toggleBtn.addEventListener("click", () => {
+      triggerMcpAction("toggle", { serverId: srv.id, enabled: srv.enabled === false });
+    });
+
+    const reconBtn = document.createElement("button");
+    reconBtn.type = "button";
+    reconBtn.className = "copy-btn";
+    reconBtn.textContent = dict.mcpProxyReconnect;
+    reconBtn.addEventListener("click", () => {
+      triggerMcpAction("reconnect", { serverId: srv.id });
+    });
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "copy-btn";
+    editBtn.disabled = readOnly;
+    editBtn.textContent = dict.mcpProxyEdit;
+    editBtn.addEventListener("click", () => {
+      triggerMcpAction("open_editor", { serverId: srv.id });
+    });
+
+    wrap.append(toggleBtn, reconBtn, editBtn);
+    tdAct.appendChild(wrap);
+    tr.appendChild(tdAct);
+    return tr;
+  });
+  tbody.replaceChildren(...rows);
 }
 
 function bindEvents() {
@@ -1093,6 +1304,11 @@ function bindEvents() {
   if (cleanupAuditBtn) cleanupAuditBtn.addEventListener("click", () => triggerCleanup("audit"));
   if (cleanupDbBtn) cleanupDbBtn.addEventListener("click", () => triggerCleanup("db"));
 
+  const mcpOpenEditorBtn = document.getElementById("btn-mcp-open-editor");
+  const mcpReconnectAllBtn = document.getElementById("btn-mcp-reconnect-all");
+  if (mcpOpenEditorBtn) mcpOpenEditorBtn.addEventListener("click", () => triggerMcpAction("open_editor"));
+  if (mcpReconnectAllBtn) mcpReconnectAllBtn.addEventListener("click", () => triggerMcpAction("reconnect"));
+
   const funnelEl = document.getElementById("opt-funnel-port");
   const remoteEl = document.getElementById("opt-remote-port");
   const roEl = document.getElementById("opt-readonly");
@@ -1120,6 +1336,7 @@ function bindEvents() {
 
   roEl.addEventListener("change", () => {
     state.readOnlyMode = Boolean(roEl.checked);
+    renderMcpProxySection(lastSnapshot);
     scheduleSaveOptions();
   });
 
@@ -1248,6 +1465,22 @@ async function init() {
         }
         if (typeof saved.readOnlyMode === "boolean") {
           state.readOnlyMode = saved.readOnlyMode;
+        }
+        if (typeof saved.mcpActionTriggerAt === "number" && saved.mcpActionTriggerAt > 0) {
+          state.mcpActionTriggerAt = saved.mcpActionTriggerAt;
+        }
+        if (
+          saved.mcpActionKind === "open_editor" ||
+          saved.mcpActionKind === "toggle" ||
+          saved.mcpActionKind === "reconnect"
+        ) {
+          state.mcpActionKind = saved.mcpActionKind;
+        }
+        if (typeof saved.mcpActionServerId === "string" && saved.mcpActionServerId) {
+          state.mcpActionServerId = saved.mcpActionServerId;
+        }
+        if (typeof saved.mcpActionEnabled === "boolean") {
+          state.mcpActionEnabled = saved.mcpActionEnabled;
         }
       }
     }

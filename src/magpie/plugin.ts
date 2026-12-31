@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { loadGlobalConfig } from "../config/loader.js";
+import { loadGlobalConfig, resolveGlobalConfigPath } from "../config/loader.js";
 import { AppError } from "../errors.js";
 import { createRuntimeCore, type RuntimeCore } from "../server.js";
 import { matchAnyGlob } from "../security/permission-engine.js";
@@ -12,16 +12,19 @@ import {
 } from "../tools/registry.js";
 import {
   recordLastCleanupResult,
+  recordLastMcpAction,
   recordReconcileState,
   refreshLiveStatusSnapshot,
   startLiveStatusSync,
 } from "./live-status.js";
 import {
   handleManagedCleanupTrigger,
+  handleManagedMcpTrigger,
   handleManagedPairTrigger,
   handleManagedRevokeTrigger,
   reconcileManagedTailscaleService,
   resetManagedServiceTestState,
+  type ManagedMcpActionKind,
   type ManagedServiceDeps,
 } from "./managed-service.js";
 import type { CleanupScope } from "./storage-audit.js";
@@ -44,6 +47,10 @@ export interface MagpiePluginOptions {
   revokeReopenPair?: boolean;
   cleanupTriggerAt?: number;
   cleanupScope?: CleanupScope;
+  mcpActionTriggerAt?: number;
+  mcpActionKind?: ManagedMcpActionKind;
+  mcpActionServerId?: string;
+  mcpActionEnabled?: boolean;
   funnelPort?: number;
   remotePort?: number;
   readOnlyMode?: boolean;
@@ -105,6 +112,26 @@ function normalizeOptions(raw: unknown): MagpiePluginOptions {
   if (typeof obj.readOnlyMode === "boolean") {
     out.readOnlyMode = obj.readOnlyMode;
   }
+  if (
+    typeof obj.mcpActionTriggerAt === "number" &&
+    Number.isFinite(obj.mcpActionTriggerAt) &&
+    obj.mcpActionTriggerAt > 0
+  ) {
+    out.mcpActionTriggerAt = obj.mcpActionTriggerAt;
+  }
+  if (
+    obj.mcpActionKind === "open_editor" ||
+    obj.mcpActionKind === "toggle" ||
+    obj.mcpActionKind === "reconnect"
+  ) {
+    out.mcpActionKind = obj.mcpActionKind;
+  }
+  if (typeof obj.mcpActionServerId === "string" && obj.mcpActionServerId.trim().length > 0) {
+    out.mcpActionServerId = obj.mcpActionServerId.trim();
+  }
+  if (typeof obj.mcpActionEnabled === "boolean") {
+    out.mcpActionEnabled = obj.mcpActionEnabled;
+  }
   return out;
 }
 
@@ -149,8 +176,10 @@ function createMagpiePlugin(deps?: {
           ? (_input as Record<string, unknown>).options
           : rawOptions;
     const pluginOpts = normalizeOptions(resolvedRawOptions);
-    const config = loadGlobalConfig();
+    const configPath = resolveGlobalConfigPath();
+    const config = loadGlobalConfig({ configPath });
     const stateDir = deps?.stateDirOverride ?? config.runtime.stateDir;
+    const effectiveReadOnly = config.permissions.readOnlyMode || pluginOpts.readOnlyMode === true;
     const defaultRemotePort = pluginOpts.remotePort ?? config.transport.remotePort;
     const defaultFunnelPort = pluginOpts.funnelPort ?? 443;
     const launchMode: MagpieLaunchMode = pluginOpts.launchMode ?? "managed";
@@ -168,7 +197,7 @@ function createMagpiePlugin(deps?: {
     // Writes non-secret status into magpie/page/live-status.js so the page can load it via script-src
     // even under Magpie's strict `connect-src 'none'` CSP.
     if (!deps?.disableBackgroundReconcile) {
-      startLiveStatusSync({ remotePort: defaultRemotePort, stateDir });
+      startLiveStatusSync({ remotePort: defaultRemotePort, stateDir, configPath });
     }
 
     // Background non-blocking reconciliation on install, upgrade, reload, or option change.
@@ -216,6 +245,28 @@ function createMagpiePlugin(deps?: {
           if (cleanupRes.triggered && cleanupRes.result) {
             recordLastCleanupResult(cleanupRes.result);
           }
+          return handleManagedMcpTrigger({
+            stateDir,
+            configPath,
+            remotePort: defaultRemotePort,
+            readOnlyMode: effectiveReadOnly,
+            mcpActionTriggerAt: pluginOpts.mcpActionTriggerAt,
+            mcpActionKind: pluginOpts.mcpActionKind,
+            mcpActionServerId: pluginOpts.mcpActionServerId,
+            mcpActionEnabled: pluginOpts.mcpActionEnabled,
+            syncLocalCore: async (serverId) => {
+              if (!corePromise) return;
+              const { core } = await corePromise;
+              const fresh = loadGlobalConfig({ configPath });
+              core.config.mcpServers = fresh.mcpServers;
+              await core.mcpProxy.reloadConfigs(fresh.mcpServers, { forceServerId: serverId });
+            },
+            onFeedback: (fb) => recordLastMcpAction(fb),
+            onRefreshLiveStatus: async () => {
+              await refreshLiveStatusSnapshot({ remotePort: defaultRemotePort, stateDir, configPath });
+            },
+            deps: managedDeps,
+          });
         })
         .catch((err) => {
           recordReconcileState({
@@ -225,7 +276,7 @@ function createMagpiePlugin(deps?: {
           });
         })
         .finally(() => {
-          void refreshLiveStatusSnapshot({ remotePort: defaultRemotePort, stateDir });
+          void refreshLiveStatusSnapshot({ remotePort: defaultRemotePort, stateDir, configPath });
         });
     }
 

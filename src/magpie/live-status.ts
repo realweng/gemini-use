@@ -2,6 +2,12 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { resolveGlobalConfigPath } from "../config/loader.js";
+import { readMcpServersRaw } from "../config/mcp-servers-store.js";
+import {
+  sanitizeProxyError,
+  type RedactedDownstreamServerSummary,
+} from "../mcp-proxy/hub.js";
 import {
   inspectLocalStorage,
   readToolAuditSnapshot,
@@ -9,6 +15,14 @@ import {
   type LocalStorageSnapshot,
   type ToolAuditSnapshot,
 } from "./storage-audit.js";
+
+export interface McpActionFeedback {
+  at: number;
+  kind: "open_editor" | "upsert" | "toggle" | "delete" | "reconnect";
+  ok: boolean;
+  serverId?: string;
+  message?: string;
+}
 
 export interface MagpieLiveStatusSnapshot {
   updatedAt: number;
@@ -49,6 +63,12 @@ export interface MagpieLiveStatusSnapshot {
     activeProcesses: number;
     connected: boolean;
   };
+  mcpProxy: {
+    toolExposure: "grouped" | "flat" | null;
+    servers: RedactedDownstreamServerSummary[];
+    totalTools: number;
+  };
+  lastMcpAction: McpActionFeedback | null;
   audit: ToolAuditSnapshot;
   storage: LocalStorageSnapshot;
   lastCleanup: CleanupResult | null;
@@ -57,6 +77,7 @@ export interface MagpieLiveStatusSnapshot {
 export interface LiveStatusSyncOptions {
   remotePort: number;
   stateDir?: string;
+  configPath?: string;
   targetFile?: string;
   intervalMs?: number;
   fetchFn?: typeof fetch;
@@ -71,12 +92,17 @@ const DEFAULT_STATE_DIR = path.join(os.homedir(), ".gemini-use", "state");
 let activeSyncTimer: ReturnType<typeof setInterval> | null = null;
 let activeRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let lastCleanupResult: CleanupResult | null = null;
+let lastMcpActionFeedback: McpActionFeedback | null = null;
 let lastReconcileState: { autoStart: boolean; action: string | null; reason: string | null } | null = null;
 let lastHealthySnapshot: MagpieLiveStatusSnapshot | null = null;
 let consecutiveOfflineCount = 0;
 
 export function recordLastCleanupResult(result: CleanupResult | null): void {
   lastCleanupResult = result;
+}
+
+export function recordLastMcpAction(feedback: McpActionFeedback | null): void {
+  lastMcpActionFeedback = feedback;
 }
 
 export function recordReconcileState(
@@ -89,6 +115,60 @@ export function resetLiveStatusSyncState(): void {
   lastHealthySnapshot = null;
   consecutiveOfflineCount = 0;
   lastReconcileState = null;
+  lastMcpActionFeedback = null;
+}
+
+function readOfflineMcpProxySummary(configPath?: string): MagpieLiveStatusSnapshot["mcpProxy"] {
+  try {
+    const resolved = configPath ?? resolveGlobalConfigPath();
+    const raw = readMcpServersRaw(resolved);
+    const servers: RedactedDownstreamServerSummary[] = Object.values(raw).map((cfg) => ({
+      id: cfg.id,
+      transport: cfg.transport,
+      enabled: cfg.enabled,
+      connected: false,
+      toolCount: 0,
+    }));
+    return { toolExposure: null, servers, totalTools: 0 };
+  } catch {
+    return { toolExposure: null, servers: [], totalTools: 0 };
+  }
+}
+
+function sanitizeHealthMcpProxy(
+  rawMcpProxy: unknown,
+  rawToolExposure: unknown,
+  configPath?: string
+): MagpieLiveStatusSnapshot["mcpProxy"] {
+  const toolExposure: "grouped" | "flat" | null =
+    rawToolExposure === "grouped" || rawToolExposure === "flat" ? rawToolExposure : null;
+  if (!rawMcpProxy || typeof rawMcpProxy !== "object") {
+    return { ...readOfflineMcpProxySummary(configPath), toolExposure };
+  }
+  const obj = rawMcpProxy as Record<string, unknown>;
+  const rawList = Array.isArray(obj.servers) ? obj.servers : [];
+  const servers: RedactedDownstreamServerSummary[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    const transport = rec.transport === "stdio" ? "stdio" : rec.transport === "http" ? "http" : null;
+    if (!id || !transport) continue;
+    const err = sanitizeProxyError(typeof rec.error === "string" ? rec.error : undefined);
+    servers.push({
+      id,
+      transport,
+      enabled: rec.enabled !== false,
+      connected: rec.connected === true,
+      toolCount:
+        typeof rec.toolCount === "number" && Number.isFinite(rec.toolCount)
+          ? Math.max(0, Math.floor(rec.toolCount))
+          : 0,
+      ...(err ? { error: err } : {}),
+    });
+  }
+  const totalTools = servers.reduce((sum, s) => sum + s.toolCount, 0);
+  return { toolExposure, servers, totalTools };
 }
 
 function sanitizeLastOAuthError(
@@ -146,11 +226,13 @@ function probeLoopbackHealthHttp(
 export async function probeLocalHealthSnapshot(
   remotePort: number,
   fetchFn?: typeof fetch,
-  stateDir: string = DEFAULT_STATE_DIR
+  stateDir: string = DEFAULT_STATE_DIR,
+  configPath?: string
 ): Promise<MagpieLiveStatusSnapshot> {
   const now = Date.now();
   const audit = readToolAuditSnapshot(stateDir, 200);
   const storage = inspectLocalStorage(stateDir);
+  const offlineMcpProxy = readOfflineMcpProxySummary(configPath);
 
   const makeOffline = (probeError: string | null): MagpieLiveStatusSnapshot => ({
     updatedAt: now,
@@ -183,6 +265,8 @@ export async function probeLocalHealthSnapshot(
       activeProcesses: 0,
       connected: false,
     },
+    mcpProxy: offlineMcpProxy,
+    lastMcpAction: lastMcpActionFeedback,
     audit,
     storage,
     lastCleanup: lastCleanupResult,
@@ -298,6 +382,8 @@ export async function probeLocalHealthSnapshot(
         activeProcesses,
         connected: activeSessions > 0,
       },
+      mcpProxy: sanitizeHealthMcpProxy(data.mcpProxy, data.toolExposure, configPath),
+      lastMcpAction: lastMcpActionFeedback,
       audit,
       storage,
       lastCleanup: lastCleanupResult,
@@ -329,11 +415,21 @@ export async function refreshLiveStatusSnapshot(
   opts: LiveStatusSyncOptions
 ): Promise<MagpieLiveStatusSnapshot> {
   const stateDir = opts.stateDir ?? DEFAULT_STATE_DIR;
-  let snapshot = await probeLocalHealthSnapshot(opts.remotePort, opts.fetchFn, stateDir);
+  let snapshot = await probeLocalHealthSnapshot(
+    opts.remotePort,
+    opts.fetchFn,
+    stateDir,
+    opts.configPath
+  );
 
   if (!snapshot.service.ok) {
     await new Promise((r) => setTimeout(r, 250));
-    snapshot = await probeLocalHealthSnapshot(opts.remotePort, opts.fetchFn, stateDir);
+    snapshot = await probeLocalHealthSnapshot(
+      opts.remotePort,
+      opts.fetchFn,
+      stateDir,
+      opts.configPath
+    );
   }
 
   let toWrite = snapshot;
@@ -350,6 +446,7 @@ export async function refreshLiveStatusSnapshot(
       toWrite = {
         ...lastHealthySnapshot,
         updatedAt: snapshot.updatedAt,
+        lastMcpAction: snapshot.lastMcpAction,
         audit: snapshot.audit,
         storage: snapshot.storage,
         lastCleanup: snapshot.lastCleanup,

@@ -1,10 +1,10 @@
 import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { loadGlobalConfig } from "./config/loader.js";
+import { loadGlobalConfig, resolveGlobalConfigPath } from "./config/loader.js";
 import type { GlobalConfig } from "./config/schema.js";
 import { AppError, toMcpError, toMcpOk } from "./errors.js";
-import { McpProxyHub } from "./mcp-proxy/hub.js";
+import { buildProxyCallOptionsFromExtra, McpProxyHub } from "./mcp-proxy/hub.js";
 import { ProviderRegistry } from "./providers/registry.js";
 import { ProcessRegistry } from "./runtime/process-registry.js";
 import { TaskManager } from "./runtime/task-manager.js";
@@ -22,6 +22,7 @@ import { ShellRunner } from "./tools/shell.js";
 
 export interface RuntimeCore {
   config: GlobalConfig;
+  configPath: string;
   pathGuard: PathGuard;
   registry: ProviderRegistry;
   taskManager: TaskManager;
@@ -38,8 +39,9 @@ export interface RuntimeServerBundle extends RuntimeCore {
 
 export function createRuntimeCore(
   config = loadGlobalConfig(),
-  options: { isDaemonMode?: boolean } = {}
+  options: { isDaemonMode?: boolean; configPath?: string } = {}
 ): RuntimeCore {
+  const configPath = options.configPath ?? resolveGlobalConfigPath();
   const managedWorktreesRoot = path.join(config.runtime.stateDir, "worktrees");
   const pathGuard = new PathGuard(
     config.security.allowedRoots,
@@ -72,6 +74,7 @@ export function createRuntimeCore(
   const permissionEngine = new PermissionEngine(config.permissions, config.runtime.stateDir);
   return {
     config,
+    configPath,
     pathGuard,
     registry,
     taskManager,
@@ -337,7 +340,7 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
           .describe("Arguments forwarded directly to the downstream MCP tool."),
       },
       { openWorldHint: true },
-      async (args) => {
+      async (args, extra) => {
         const evalResult = permissionEngine.evaluate({
           entryTool: "flat",
           action: proxied.namespacedName,
@@ -370,7 +373,11 @@ export function createMcpServerForRuntime(core: RuntimeCore): McpServer {
 
         const startedAt = Date.now();
         try {
-          const out = await mcpProxy.callTool(proxied.namespacedName, args.arguments ?? {});
+          const out = await mcpProxy.callTool(
+            proxied.namespacedName,
+            args.arguments ?? {},
+            buildProxyCallOptionsFromExtra(extra as ToolCallExtra)
+          );
           permissionEngine.recordAudit({
             entryTool: "flat",
             action: proxied.namespacedName,

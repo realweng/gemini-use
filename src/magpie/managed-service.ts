@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
+import { resolveGlobalConfigPath } from "../config/loader.js";
+import { setMcpServerEnabledInConfigFile } from "../config/mcp-servers-store.js";
 import type { GlobalConfig } from "../config/schema.js";
+import type { RedactedDownstreamServerSummary } from "../mcp-proxy/hub.js";
 import { sendDesktopNotification, type NotificationPayload } from "../runtime/notify.js";
 import { createRuntimeCore } from "../server.js";
+import { callAdminIpc } from "../transport/admin-ipc.js";
 import { startHttpDaemon } from "../transport/http-server.js";
 import { hardenPermissions } from "../transport/oauth-crypto.js";
 import { OAuthProvider } from "../transport/oauth-provider.js";
@@ -19,6 +23,13 @@ import {
   openTailscaleSetupGuideInBrowser,
   type BrowserGuideDeps,
 } from "./browser-guide.js";
+import type { McpActionFeedback } from "./live-status.js";
+import {
+  defaultVerifyDaemonConfigPath,
+  openMcpEditorInBrowser,
+  stopSharedMcpEditorServer,
+  type McpMutationResult,
+} from "./mcp-editor-server.js";
 import {
   cleanupHistoricalData,
   type CleanupResult,
@@ -67,21 +78,23 @@ let ownedDaemon: OwnedDaemonState | null = null;
 let lastHandledPairTriggerAt = 0;
 let lastHandledRevokeTriggerAt = 0;
 let lastHandledCleanupTriggerAt = 0;
+let lastHandledMcpTriggerAt = 0;
 let exitHookRegistered = false;
 
 export function resetManagedServiceTestState(): void {
   lastHandledPairTriggerAt = 0;
   lastHandledRevokeTriggerAt = 0;
   lastHandledCleanupTriggerAt = 0;
+  lastHandledMcpTriggerAt = 0;
 }
 
 /**
  * OS-atomic cross-process deduplication so Magpie plugin host restarts or
- * duplicate module reloads never fire the same pair/revoke/cleanup trigger twice.
+ * duplicate module reloads never fire the same pair/revoke/cleanup/mcp trigger twice.
  */
 function claimManagedTrigger(
   stateDir: string,
-  kind: "pair" | "revoke" | "cleanup",
+  kind: "pair" | "revoke" | "cleanup" | "mcp",
   triggerAt: number
 ): boolean {
   const runDir = path.join(stateDir, "run");
@@ -111,6 +124,7 @@ function claimManagedTrigger(
 }
 
 async function stopOwnedDaemon(): Promise<boolean> {
+  await stopSharedMcpEditorServer().catch(() => {});
   if (!ownedDaemon) return false;
   const current = ownedDaemon;
   ownedDaemon = null;
@@ -577,4 +591,215 @@ export function handleManagedCleanupTrigger(params: {
     });
   }
   return { triggered: true, result };
+}
+
+export type ManagedMcpActionKind = "open_editor" | "toggle" | "reconnect";
+
+export async function triggerDaemonMcpProxyReload(
+  stateDir: string,
+  serverId?: string
+): Promise<McpMutationResult> {
+  try {
+    const res = await callAdminIpc<{
+      ok?: boolean;
+      servers?: RedactedDownstreamServerSummary[];
+      error?: string;
+      message?: string;
+    }>(stateDir, "POST", "/mcp-proxy/reload", serverId ? { serverId } : {}, {
+      timeoutMs: 25_000,
+    });
+    if (res.ok === true) {
+      return {
+        ok: true,
+        reloadedDaemon: true,
+        servers: Array.isArray(res.servers) ? res.servers : undefined,
+      };
+    }
+    return {
+      ok: false,
+      reloadedDaemon: false,
+      warning: res.error || res.message || "守护进程重载第三方 MCP 失败。",
+    };
+  } catch {
+    return {
+      ok: true,
+      reloadedDaemon: false,
+      warning: "配置已更新，但本地守护进程未运行或暂不可达；启动服务后将自动生效。",
+    };
+  }
+}
+
+export async function handleManagedMcpTrigger(params: {
+  stateDir: string;
+  configPath?: string;
+  remotePort: number;
+  readOnlyMode: boolean;
+  mcpActionTriggerAt?: number;
+  mcpActionKind?: ManagedMcpActionKind;
+  mcpActionServerId?: string;
+  mcpActionEnabled?: boolean;
+  syncLocalCore?: (serverId?: string) => Promise<void>;
+  onFeedback?: (feedback: McpActionFeedback) => void;
+  onRefreshLiveStatus?: () => Promise<void>;
+  deps?: ManagedServiceDeps;
+}): Promise<{ triggered: boolean; ok?: boolean; message?: string; url?: string }> {
+  const triggerAt = params.mcpActionTriggerAt;
+  const kind = params.mcpActionKind;
+  if (
+    typeof triggerAt !== "number" ||
+    !Number.isFinite(triggerAt) ||
+    triggerAt <= 0 ||
+    !kind
+  ) {
+    return { triggered: false };
+  }
+  if (triggerAt <= lastHandledMcpTriggerAt) {
+    return { triggered: false };
+  }
+  const now = params.deps?.now ? params.deps.now() : Date.now();
+  if (now - triggerAt > PAIR_TRIGGER_FRESH_WINDOW_MS) {
+    lastHandledMcpTriggerAt = triggerAt;
+    return { triggered: false, message: "stale_trigger_ignored" };
+  }
+
+  if (!claimManagedTrigger(params.stateDir, "mcp", triggerAt)) {
+    lastHandledMcpTriggerAt = triggerAt;
+    return { triggered: false, message: "already_handled" };
+  }
+
+  lastHandledMcpTriggerAt = triggerAt;
+  const configPath = params.configPath ?? resolveGlobalConfigPath();
+  const notify = params.deps?.notify ?? ((p) => sendDesktopNotification(p));
+
+  const runReloadAndSync = async (
+    mutKind: "upsert" | "toggle" | "delete" | "reconnect",
+    serverId?: string
+  ): Promise<McpMutationResult> => {
+    const reloadRes = await triggerDaemonMcpProxyReload(params.stateDir, serverId);
+    await params.syncLocalCore?.(serverId).catch(() => {});
+
+    let ok = reloadRes.ok;
+    let message: string;
+    if (mutKind === "reconnect" && !reloadRes.reloadedDaemon) {
+      ok = false;
+      message = "本地守护进程未运行，无法热重连；请先启动 Tailscale + OAuth 服务。";
+    } else if (reloadRes.warning) {
+      message = reloadRes.warning;
+    } else if (mutKind === "reconnect") {
+      message = serverId ? `已重新连接第三方 MCP「${serverId}」` : "已完成全部第三方 MCP 热重载";
+    } else if (mutKind === "toggle") {
+      message = serverId ? `已更新「${serverId}」启用状态并热重载` : "已更新启用状态并热重载";
+    } else if (mutKind === "delete") {
+      message = serverId ? `已删除第三方 MCP「${serverId}」并热重载` : "已删除并热重载";
+    } else {
+      message = serverId ? `已保存第三方 MCP「${serverId}」并热重载` : "已保存并热重载";
+    }
+
+    params.onFeedback?.({
+      at: Date.now(),
+      kind: mutKind,
+      ok,
+      ...(serverId ? { serverId } : {}),
+      message,
+    });
+    await params.onRefreshLiveStatus?.().catch(() => {});
+    return {
+      ...reloadRes,
+      ok,
+      ...(mutKind === "reconnect" && !reloadRes.reloadedDaemon ? { warning: message } : {}),
+    };
+  };
+
+  try {
+    if (kind === "open_editor") {
+      const { probeLocalHealthSnapshot } = await import("./live-status.js");
+      const opened = await openMcpEditorInBrowser({
+        configPath,
+        stateDir: params.stateDir,
+        readOnlyMode: params.readOnlyMode,
+        editServerId: params.mcpActionServerId,
+        getLiveServers: async () => {
+          const snap = await probeLocalHealthSnapshot(
+            params.remotePort,
+            undefined,
+            params.stateDir,
+            configPath
+          );
+          return snap.mcpProxy.servers;
+        },
+        onAfterMutate: async ({ kind: mutKind, serverId }) => runReloadAndSync(mutKind, serverId),
+        browserDeps: params.deps?.browserDeps,
+      });
+
+      const msg = opened.openedBrowser
+        ? "已在浏览器打开第三方 MCP 安全配置页（仅本机 127.0.0.1 可访问）"
+        : `第三方 MCP 配置页已就绪：${opened.url}`;
+      params.onFeedback?.({
+        at: Date.now(),
+        kind: "open_editor",
+        ok: true,
+        ...(params.mcpActionServerId ? { serverId: params.mcpActionServerId } : {}),
+        message: msg,
+      });
+      await params.onRefreshLiveStatus?.().catch(() => {});
+      return { triggered: true, ok: true, message: msg, url: opened.url };
+    }
+
+    if (kind === "toggle") {
+      const serverId = params.mcpActionServerId?.trim();
+      if (params.readOnlyMode) {
+        const msg = "插件宿主处于只读保护模式，禁止启停第三方 MCP。";
+        params.onFeedback?.({
+          at: Date.now(),
+          kind: "toggle",
+          ok: false,
+          ...(serverId ? { serverId } : {}),
+          message: msg,
+        });
+        await params.onRefreshLiveStatus?.().catch(() => {});
+        return { triggered: true, ok: false, message: msg };
+      }
+      if (!serverId || typeof params.mcpActionEnabled !== "boolean") {
+        const msg = "缺少要切换的第三方 MCP 服务 ID 或目标状态。";
+        params.onFeedback?.({ at: Date.now(), kind: "toggle", ok: false, message: msg });
+        await params.onRefreshLiveStatus?.().catch(() => {});
+        return { triggered: true, ok: false, message: msg };
+      }
+      const consistency = await defaultVerifyDaemonConfigPath(params.stateDir, configPath);
+      if (!consistency.ok) {
+        const msg = consistency.message ?? "守护进程配置文件路径不一致，已中止写入。";
+        params.onFeedback?.({ at: Date.now(), kind: "toggle", ok: false, serverId, message: msg });
+        await params.onRefreshLiveStatus?.().catch(() => {});
+        return { triggered: true, ok: false, message: msg };
+      }
+      setMcpServerEnabledInConfigFile(configPath, serverId, params.mcpActionEnabled);
+      const res = await runReloadAndSync("toggle", serverId);
+      if (res.ok) {
+        notify({
+          title: "Gemini Use 第三方 MCP 已更新",
+          subtitle: `${serverId} · ${params.mcpActionEnabled ? "已启用" : "已禁用"}`,
+          body: res.warning ?? "已自动热重载下游 MCP 连接。",
+        });
+      }
+      return { triggered: true, ok: res.ok, message: res.warning };
+    }
+
+    if (kind === "reconnect") {
+      const res = await runReloadAndSync("reconnect", params.mcpActionServerId);
+      return { triggered: true, ok: res.ok, message: res.warning };
+    }
+
+    return { triggered: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    params.onFeedback?.({
+      at: Date.now(),
+      kind,
+      ok: false,
+      ...(params.mcpActionServerId ? { serverId: params.mcpActionServerId } : {}),
+      message: msg,
+    });
+    await params.onRefreshLiveStatus?.().catch(() => {});
+    return { triggered: true, ok: false, message: msg };
+  }
 }

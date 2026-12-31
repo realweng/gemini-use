@@ -162,6 +162,49 @@
       </div>
     </section>
 
+    <!-- Third-Party MCP Proxy Onboarding -->
+    <section class="card" id="panel-mcp-proxy">
+      <div class="card-head">
+        <h2 data-i18n="mcpProxyTitle">第三方 MCP 纳管</h2>
+        <div class="mcp-proxy-badges">
+          <span class="badge" id="mcp-proxy-exposure-badge">--</span>
+          <span class="badge badge-accent" id="mcp-proxy-tools-badge">--</span>
+        </div>
+      </div>
+
+      <p class="hint" data-i18n="mcpProxyHint">
+        将第三方 HTTP 或本地 stdio MCP 纳管进 gemini-use，供 Gemini App 直接调用。密钥仅通过本机临时浏览器配置页直接写入 config.yaml（0600 权限），不经过 Magpie 选项存储。
+      </p>
+
+      <div class="action-row">
+        <button type="button" class="primary-btn" id="btn-mcp-open-editor" data-i18n="mcpProxyOpenEditorBtn">
+          新增 / 管理第三方 MCP（浏览器安全编辑）
+        </button>
+        <button type="button" class="copy-btn" id="btn-mcp-reconnect-all" data-i18n="mcpProxyReconnectAllBtn">
+          全部重连
+        </button>
+      </div>
+      <p id="mcp-proxy-feedback" class="hint-sm"></p>
+
+      <div class="audit-table-wrap mcp-proxy-table-wrap">
+        <table class="audit-table mcp-proxy-table">
+          <thead>
+            <tr>
+              <th data-i18n="mcpProxyColId">服务 ID</th>
+              <th data-i18n="mcpProxyColTransport">类型</th>
+              <th data-i18n="mcpProxyColStatus">连接与工具数</th>
+              <th data-i18n="mcpProxyColActions">操作</th>
+            </tr>
+          </thead>
+          <tbody id="mcp-proxy-tbody">
+            <tr>
+              <td colspan="4" class="audit-empty" data-i18n="mcpProxyEmpty">尚未纳管第三方 MCP，点击上方按钮在浏览器中安全新增</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- Real-Time Tool Call Activity & Audit Logs -->
     <section class="card" id="panel-audit">
       <div class="card-head">

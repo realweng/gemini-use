@@ -558,13 +558,13 @@ export async function startStdioBridge(options: StdioBridgeOptions): Promise<voi
   });
 
   const upstreamClient = new Client(
-    { name: "gemini-use-bridge", version: "0.12.0" },
+    { name: "gemini-use-bridge", version: "0.13.0" },
     { capabilities: {} }
   );
   await upstreamClient.connect(upstreamTransport);
 
   const localServer = new Server(
-    { name: "gemini-use-bridge", version: "0.12.0" },
+    { name: "gemini-use-bridge", version: "0.13.0" },
     { capabilities: { tools: {} } }
   );
 

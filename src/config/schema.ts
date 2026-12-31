@@ -62,7 +62,7 @@ export const DownstreamMcpServerSchema = z.object({
   // tool filtering
   allowTools: z.array(z.string()).optional(),
   denyTools: z.array(z.string()).optional(),
-  timeoutMs: z.number().int().positive().default(15_000),
+  timeoutMs: z.number().int().positive().default(120_000),
 });
 
 export type DownstreamMcpServerConfig = z.infer<typeof DownstreamMcpServerSchema>;
@@ -100,7 +100,7 @@ export const ProcessesConfigSchema = z.object({
 
 export const MIN_PORT = 1024;
 export const MAX_PORT = 65535;
-export const SERVER_VERSION = "0.12.0";
+export const SERVER_VERSION = "0.13.0";
 
 export const TransportConfigSchema = z
   .object({

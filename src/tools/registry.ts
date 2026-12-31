@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { GlobalConfig } from "../config/schema.js";
 import { AppError } from "../errors.js";
-import type { McpProxyHub } from "../mcp-proxy/hub.js";
+import { buildProxyCallOptionsFromExtra, type McpProxyHub } from "../mcp-proxy/hub.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import type { ProcessRegistry } from "../runtime/process-registry.js";
 import { ProgressBridge, type SendProgressFn } from "../runtime/progress-bridge.js";
@@ -782,7 +782,8 @@ export function createToolRegistry(ctx: ToolRegistryContext): AnyToolDefinition[
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       secondaryTargets: (args) => (typeof args.tool === "string" ? [args.tool] : []),
-      handler: (args) => mcpProxy.callTool(args.tool, args.arguments ?? {}),
+      handler: (args, extra) =>
+        mcpProxy.callTool(args.tool, args.arguments ?? {}, buildProxyCallOptionsFromExtra(extra)),
     }),
 
     defineTool({

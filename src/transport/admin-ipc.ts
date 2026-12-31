@@ -67,9 +67,11 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 
 export async function startAdminIpcServer(params: {
   stateDir: string;
+  configPath?: string;
   oauth?: OAuthProvider;
   permissionEngine?: PermissionEngine;
   getActiveSessionCount: () => number;
+  onReloadMcpProxy?: (opts: { serverId?: string }) => Promise<unknown>;
 }): Promise<AdminIpcServerHandle> {
   const paths = resolveAdminIpcPaths(params.stateDir);
   const runDir = path.dirname(paths.secretPath);
@@ -101,6 +103,7 @@ export async function startAdminIpcServer(params: {
           sendJson(res, 200, {
             ok: true,
             oauthEnabled: false,
+            ...(params.configPath ? { configPath: params.configPath } : {}),
             activeSessions: params.getActiveSessionCount(),
             ...(params.permissionEngine ? { permissions: params.permissionEngine.getSnapshot() } : {}),
           });
@@ -109,6 +112,7 @@ export async function startAdminIpcServer(params: {
         sendJson(res, 200, {
           ok: true,
           oauthEnabled: true,
+          ...(params.configPath ? { configPath: params.configPath } : {}),
           publicUrl: params.oauth.publicUrl,
           mcpUrl: params.oauth.mcpResourceUrl,
           activeSessions: params.getActiveSessionCount(),
@@ -199,6 +203,21 @@ export async function startAdminIpcServer(params: {
         return;
       }
 
+      if (p === "/mcp-proxy/reload" && req.method === "POST") {
+        if (!params.onReloadMcpProxy) {
+          sendJson(res, 404, { error: "MCP proxy reload is not supported on this daemon" });
+          return;
+        }
+        const body = await readJson(req);
+        const serverId =
+          typeof body.serverId === "string" && body.serverId.trim().length > 0
+            ? body.serverId.trim()
+            : undefined;
+        const result = await params.onReloadMcpProxy({ serverId });
+        sendJson(res, 200, { ok: true, result });
+        return;
+      }
+
       sendJson(res, 404, { error: "Unknown admin IPC route" });
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -240,7 +259,8 @@ export async function callAdminIpc<T = Record<string, unknown>>(
   stateDir: string,
   method: "GET" | "POST",
   routePath: string,
-  body?: Record<string, unknown>
+  body?: Record<string, unknown>,
+  options?: { timeoutMs?: number }
 ): Promise<T> {
   const paths = resolveAdminIpcPaths(stateDir);
   if (!fs.existsSync(paths.secretPath)) {
@@ -250,6 +270,7 @@ export async function callAdminIpc<T = Record<string, unknown>>(
   }
   const secret = fs.readFileSync(paths.secretPath, "utf8").trim();
   const payload = body ? JSON.stringify(body) : undefined;
+  const timeoutMs = options?.timeoutMs ?? 5_000;
 
   return new Promise<T>((resolve, reject) => {
     const req = http.request(
@@ -266,7 +287,7 @@ export async function callAdminIpc<T = Record<string, unknown>>(
               }
             : {}),
         },
-        timeout: 5_000,
+        timeout: timeoutMs,
       },
       (res) => {
         const chunks: Buffer[] = [];
